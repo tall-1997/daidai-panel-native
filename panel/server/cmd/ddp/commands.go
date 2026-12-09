@@ -891,8 +891,8 @@ func runResetPassword(rt *cliRuntime, args []string) error {
 	if newPassword == "" {
 		return fmt.Errorf("用法: ddp reset-password <用户名> <新密码>")
 	}
-	if !validator.ValidatePassword(newPassword) {
-		return fmt.Errorf("新密码长度需在 6-128 位之间")
+	if !validator.ValidateNewPassword(newPassword) {
+		return fmt.Errorf("新%s", validator.NewPasswordRuleMessage)
 	}
 
 	var user model.User
@@ -923,7 +923,9 @@ func runResetPassword(rt *cliRuntime, args []string) error {
 		return fmt.Errorf("密码哈希失败: %w", err)
 	}
 
-	if err := database.DB.Model(&user).Update("password", hash).Error; err != nil {
+	// 与网页改密一致：新密码与清掉该用户的全部通行密钥在同一事务里落库
+	removedPasskeys, err := service.SetPasswordAndClearPasskeys(user.ID, hash)
+	if err != nil {
 		return fmt.Errorf("更新密码失败: %w", err)
 	}
 
@@ -934,7 +936,15 @@ func runResetPassword(rt *cliRuntime, args []string) error {
 	// 撤销写在库里，运行中的面板下一个请求就能看到，不用重启。
 	revoked := service.RevokeAllUserSessions(user.ID)
 
+	// 安全审计：命令行没有登录身份，操作者记成「ddp 命令行」、IP 记 cli，网页的审计日志里能看到这次重置
+	service.RecordSecurityAudit(nil, "ddp 命令行", service.AuditUserPasswordReset,
+		"通过命令行重置用户 "+user.Username+" 的密码", "cli")
+
 	fmt.Printf("已重置用户 %s 的密码，已撤销 %d 个登录会话\n", user.Username, revoked)
+	// 确实清掉了通行密钥才多打一行，没有时输出与原来一致
+	if removedPasskeys > 0 {
+		fmt.Printf("已清除该用户添加的 %d 个通行密钥\n", removedPasskeys)
+	}
 	return nil
 }
 

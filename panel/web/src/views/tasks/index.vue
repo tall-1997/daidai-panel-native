@@ -2,6 +2,7 @@
 import { ref, onMounted, onBeforeUnmount, onActivated, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { taskApi } from '@/api/task'
+import type { TaskRecentRun } from '@/api/task'
 import { depsApi, type PythonRuntimeInfo } from '@/api/deps'
 import { useAuthStore } from '@/stores/auth'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -17,6 +18,7 @@ import TaskDetail from './components/TaskDetail.vue'
 import LogFileBrowser from './components/LogFileBrowser.vue'
 import ViewManager from './components/ViewManager.vue'
 import TaskCronList from './components/TaskCronList.vue'
+import TaskHealthPanel from '@/components/TaskHealthPanel.vue'
 import { DEFAULT_CRON_DAILY_MIDNIGHT } from './components/CronInput.vue'
 import BatchAddLabelDialog from './components/BatchAddLabelDialog.vue'
 import BatchNotifyDialog from './components/BatchNotifyDialog.vue'
@@ -44,15 +46,12 @@ const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const { isMobile, width: viewportWidth } = useResponsive()
-// 窄桌面：还没到移动端卡片布局，但表格已经装不下全部列。
-// 1600 这个阈值来自实测：固定宽列合计 930px，加上三个弹性列的 min-width 230px 共 1160px，
-// 再算上侧栏 218px 与 .layout-main 的左右 20px 内边距，窗口宽 <1600 时弹性列就开始被压到下限，
-// 命令/标签/定时规则接连换行，行高从 ~50px 涨到 100~190px（1280×720 下只剩 3~4 行可见）。
-// 典型受害者是 14 寸笔记本 1920×1080 + 150% 系统缩放 = 等效 1280×720。
-// v3.3.8（issue #163）把「最后运行」「下次运行」两列（各 160）合成一列「运行时间」（184），宽桌面固定列少了 136px；
-// 阈值没跟着重算，仍按 1600 切换——窄桌面要省的主要是「耗时」与名称标签，这条线本身没变。
-const isNarrowDesktop = computed(() => !isMobile.value && viewportWidth.value < 1600)
-const { isPageActive } = usePageActivity()
+// 窄桌面：还没到移动端卡片布局，但表格已经装不下宽桌全部列（含「最近 20 次」与「耗时」）。
+// 1760 阈值来自实测：v4.0 新增「最近 20 次」（124px）与展开列（32px）后，宽桌固定列合计超过 1020px，
+// 算上侧栏 218px 与 .layout-main 左右 20px 内边距，1600~1759px 下仍会把名称/命令列挤得偏窄；
+// 提高至 1760 后，1600px 级桌面默认走窄桌精简列，宽屏再放出「最近 20 次」与「耗时」。
+const isNarrowDesktop = computed(() => !isMobile.value && viewportWidth.value < 1760)
+const { isPageActive, isViewActive } = usePageActivity()
 let statusTimer: ReturnType<typeof setInterval> | null = null
 // 列表请求序号闸。loadTasks 在整页十几处被调用（切视图 / 分组、翻页、筛选、排序、增删改后重拉、keep-alive 回页……），
 // 几次请求可能同时在飞，返回顺序没有保证；原来是「后到者赢」，快速连点标签时列表会显示旧筛选的结果、
@@ -123,6 +122,14 @@ const selectedIdSet = computed(() => new Set(selectedIds.value))
 const taskTableRef = ref<any>(null)
 // 页面根：翻页回顶（scrollListToTop）的锚点
 const pageRootRef = ref<HTMLElement | null>(null)
+
+// ---- v4.0 F5：「最近 20 次」小柱列 + 展开行健康画像 ----
+// 「最近 20 次」按当前页的 id 一次批量取（一页只发 1 个请求），键是任务 id 的字符串形式，每个数组旧 → 新。
+// 只在桌面宽屏显示这一列：移动端是卡片、窄桌面（<1600）列宽已经压到下限，都不显示也不请求。
+const recentRuns = ref<Record<string, TaskRecentRun[]>>({})
+let recentRunsSeq = 0
+// 展开行（健康画像）：同一时刻只展开一行，既省请求，也让拖拽判定简单（见 dragSortDisabledReason）
+const expandedTaskId = ref<number | null>(null)
 // 视图分组栏实例：移动端「新建视图 / 视图管理」两个入口收进了工具栏的「+」菜单，要经它 expose 的方法打开
 const viewManagerRef = ref<InstanceType<typeof ViewManager> | null>(null)
 const nameLabelPrefs = ref<TaskNameLabelPrefs>(readStoredTaskNameLabelPrefs())
@@ -354,6 +361,8 @@ const dragSortDisabledReason = computed(() => {
   if (viewSortRules.value.length > 0) return '当前视图自带排序规则，切到不带排序的视图再拖拽'
   if (tasks.value.length < 2) return '至少两条任务才能拖拽排序'
   if (hasRunningTasks.value) return '运行中的任务被临时排到了最前，此时拖拽的落点会算错；等它跑完再拖，或先切到「已启用」/「已禁用」页签排'
+  // 展开行在 tbody 里多占一个 <tr>，sortablejs 的 oldIndex / newIndex 会把它算进去，和 tasks 的下标对不上
+  if (expandedTaskId.value !== null) return '先收起展开的健康画像再拖拽'
   return ''
 })
 const sortableEnabled = computed(() => dragSortDisabledReason.value === '')
@@ -612,6 +621,11 @@ watch(isMobile, (mobile) => {
 // 挂在 tasks 的整体替换上而不是只写进 loadTasks：运行后的回读、轮询合并剔除行也会换数组，一处收口。
 // 只裁不清：批量启用 / 置顶之后重拉，勾着的任务都还在，接着做下一个批量操作不用重选。
 watch(tasks, (rows) => {
+  // 展开的那一行已经不在本页（翻页、筛选、被删）：EP 会按 row-key 自己收起，但不回调 expand-change，这里补清记录，
+  // 否则 dragSortDisabledReason 会一直以为「有展开的行」而禁掉拖拽
+  if (expandedTaskId.value !== null && !rows.some(row => row?.id === expandedTaskId.value)) {
+    expandedTaskId.value = null
+  }
   if (!isMobile.value || selectedIds.value.length === 0) return
   const present = new Set<number>(rows.map(row => row?.id))
   const kept = selectedIds.value.filter(id => present.has(id))
@@ -735,11 +749,16 @@ function startStatusPolling() {
       if (!canPollTaskStatus.value) return
       // 飞行期间 loadTasks 又发起了新的一次（切筛选、翻页……）：这份是按旧参数拿的，不能再写回列表
       if (seq !== loadTasksSeq) return
+      // 记下这一轮之前在跑的任务：合并后有谁不在跑了 = 刚跑完，「最近 20 次」要补上这一次
+      const runningBefore = tasks.value.filter(row => row?.status === 2).map(row => row.id)
       // 优先就地刷字段（顺序纹丝不动），只有这一页的成员关系真变了才整表替换 ——
       // 两条路各自的理由与代价见 mergeTaskListInPlace 的注释。
       if (!mergeTaskListInPlace(res.data, res.total)) {
         tasks.value = res.data
         total.value = res.total
+      }
+      if (runningBefore.some(id => !tasks.value.some(row => row?.id === id && row.status === 2))) {
+        void loadRecentRuns()
       }
       syncStatusPolling()
     } catch {}
@@ -773,6 +792,8 @@ async function loadTasks() {
     tasks.value = res.data
     total.value = res.total
     syncStatusPolling()
+    // 一页只发 1 个请求：按这一页的 id 批量取「最近 20 次」
+    void loadRecentRuns()
   } catch {
     // 过期请求的失败同样丢弃：更新的那次还在飞，这时报「加载失败」只会误导
     if (seq !== loadTasksSeq) return
@@ -849,6 +870,16 @@ async function handleRouteQueryAction() {
     return
   }
 
+  // 「后台进程」页点任务名跳过来（#176）：按任务名搜索，把这条任务定位出来
+  const locateKeyword = typeof route.query.keyword === 'string' ? route.query.keyword.trim() : ''
+  if (locateKeyword) {
+    keyword.value = locateKeyword
+    page.value = 1
+    await clearTaskRouteQuery()
+    void loadTasks()
+    return
+  }
+
   const taskId = Number(route.query.task_id)
   if (taskId > 0 && route.query.action === 'run') {
     await clearTaskRouteQuery()
@@ -896,6 +927,23 @@ onActivated(async () => {
   }
   await Promise.all([loadTasks(), loadNotificationChannels(), loadDefaultPythonVersion()])
   await handleRouteQueryAction()
+})
+
+// 已经停在任务页时，命令面板 / 别处再跳 `/tasks?create=1`、`/tasks?keyword=…` 只改了 query：
+// 组件既不重新挂载也不重新激活，onMounted / onActivated 都不会再跑，这里补上监听。
+// 只在「本页正处于激活态、且路由确实是任务页」时处理：
+// - 从别的页面带着 query 进来时，路由变化那一刻本页还是失活的（keep-alive），交给 onActivated 处理，不会重复执行；
+// - keep-alive 失活期间别的页面改 query 也会触发这里，靠 isViewActive / path 挡掉。
+// - 只有 query 里真带着 handleRouteQueryAction 认的那几个键（create / autoCreate / keyword / task_id+action=run）才处理；
+//   它处理完会 replace 成不带 query 的 /tasks，这次变化不带这些键，直接跳过，不会循环。
+watch(() => route.query, (query) => {
+  if (!isViewActive.value || route.path !== '/tasks') return
+  const hasAction = query.create === '1'
+    || query.autoCreate === '1'
+    || (typeof query.keyword === 'string' && query.keyword.trim() !== '')
+    || (Number(query.task_id) > 0 && query.action === 'run')
+  if (!hasAction) return
+  void handleRouteQueryAction()
 })
 
 onBeforeUnmount(() => {
@@ -1231,9 +1279,16 @@ async function handleRun(task: any) {
 async function handleStop(task: any) {
   if (!ensureCanOperate('当前账号没有停止任务权限')) return
   try {
-    await ElMessageBox.confirm(`确认停止定时任务「${task.name}」吗？`, '停止确认', { type: 'warning' })
-    await taskApi.stop(task.id)
-    ElMessage.success('任务已停止')
+    // 排队中（0.5）停止 = 取消排队（v4.0.6，issue #191）：服务端会作废队列里的请求，这次不会执行，
+    // 所以确认框换成「取消排队」的说法，免得用户以为要中断一个正在跑的进程。
+    if (task.status === 0.5) {
+      await ElMessageBox.confirm(`确认取消定时任务「${task.name}」的排队吗？任务会回到空闲，这次不会执行。`, '取消排队', { type: 'warning' })
+    } else {
+      await ElMessageBox.confirm(`确认停止定时任务「${task.name}」吗？`, '停止确认', { type: 'warning' })
+    }
+    const res = await taskApi.stop(task.id)
+    // 服务端按实际结算回不同文案（「已取消排队」/ 停止成功），优先用它；没有才回落到旧提示
+    ElMessage.success(res?.message || '任务已停止')
     // 乐观赋值按开关位还原（issue #133）：原来无条件写 1，被手动运行的禁用任务停下后会闪一下「空闲中」，
     // 等 loadTasks 回来才变回「禁用中」。服务端停止后同样按开关位结算，这里与它一致。
     task.status = isTaskSwitchOn(task) ? 1 : 0
@@ -1316,9 +1371,79 @@ async function handleCopy(task: any) {
 }
 
 // 置顶行挂 task-row-pinned，样式见 <style> 里的「Pinned Row」（与环境变量页同一套）。
+// 运行中的行挂 task-row-running（整行淡主色底 + 左缘主色竖条），流光圈在「状态」格里（.dd-running-flow 不能挂在 tr 上）。
 // 类名由 el-table 每次渲染按行数据重算，轮询就地合并、拖拽重排之后都跟着数据走，不会挂错行。
 function getRowClassName({ row }: { row: any }) {
-  return row?.is_pinned ? 'task-row-pinned' : ''
+  const classes: string[] = []
+  if (row?.is_pinned) classes.push('task-row-pinned')
+  if (row?.status === 2) classes.push('task-row-running')
+  return classes.join(' ')
+}
+
+// 「最近 20 次」只在桌面宽屏显示（理由见 recentRuns 的注释）
+const showRecentRunsColumn = computed(() => !isMobile.value && !isNarrowDesktop.value)
+
+// 按当前页的全部 id 一次取回。调用时机：每次 loadTasks 成功之后（翻页 / 筛选 / 搜索 / 增删改都会走它）、
+// 这一列从隐藏变成显示时、以及轮询发现有任务刚跑完时。都是「一次一个请求」，不会按行发。
+async function loadRecentRuns() {
+  if (!showRecentRunsColumn.value) return
+  const seq = ++recentRunsSeq
+  const ids = tasks.value.map(row => Number(row?.id)).filter(id => id > 0).slice(0, 100)
+  try {
+    const res = await taskApi.recentRuns(ids, 20)
+    if (seq !== recentRunsSeq) return
+    recentRuns.value = res?.runs || {}
+  } catch {
+    // 小柱图只是锦上添花，失败时静默留空，不弹错
+    if (seq === recentRunsSeq) recentRuns.value = {}
+  }
+}
+
+// 小柱：颜色按 成功 / 失败 / 已终止（超时或手动停止），高度按这一行里最长的一次耗时归一化（最低 25%）。
+// 数据回来时整体算一遍，模板里按任务 id 取，不在每次渲染里逐行重算。
+const recentRunBars = computed(() => {
+  const result: Record<string, { key: number; tone: string; height: string; title: string }[]> = {}
+  for (const [id, runs] of Object.entries(recentRuns.value)) {
+    const max = Math.max(0, ...runs.map(run => run.duration || 0))
+    result[id] = runs.map((run, index) => {
+      const tone = run.status === 0 ? 'ok' : run.status === 1 ? 'err' : 'warn'
+      const text = run.status === 0 ? '成功' : run.status === 1 ? '失败' : '已终止'
+      const height = max > 0 && run.duration ? 25 + (run.duration / max) * 75 : 25
+      return {
+        key: index,
+        tone,
+        height: `${height.toFixed(0)}%`,
+        title: `${text} · ${formatDuration(run.duration)}`,
+      }
+    })
+  }
+  return result
+})
+
+watch(showRecentRunsColumn, (visible) => {
+  if (visible) void loadRecentRuns()
+})
+
+// 展开行：EP 自己切换展开状态后回调这里。只保留最新展开的那一行，其余收起（手风琴）。
+function handleExpandChange(row: any, expandedRows: any[]) {
+  const isOpen = expandedRows.some(item => item?.id === row?.id)
+  if (!isOpen) {
+    if (expandedTaskId.value === row?.id) expandedTaskId.value = null
+    return
+  }
+  expandedTaskId.value = row.id
+  for (const other of expandedRows) {
+    if (other?.id !== row.id) taskTableRef.value?.toggleRowExpansion(other, false)
+  }
+}
+
+// 点行的空白处也能展开 / 收起健康画像（原来整行就是 pointer 光标，但点了什么都不发生）。
+// 点在按钮、链接、复选框、拖拽手柄、下拉菜单上时不处理；正在选中文字（比如复制命令）时也不处理。
+function handleRowClick(row: any, _column: any, event: MouseEvent) {
+  const target = event?.target as HTMLElement | null
+  if (target?.closest('button, a, input, label, .el-checkbox, .el-dropdown, .task-drag-handle, .script-link, .el-table__expand-icon')) return
+  if (window.getSelection()?.toString()) return
+  taskTableRef.value?.toggleRowExpansion(row)
 }
 
 async function handlePin(task: any) {
@@ -1371,9 +1496,13 @@ async function handlePin(task: any) {
 function taskActionItems(row: any, options: { alwaysShowDetail?: boolean } = {}): SplitButtonItem[] {
   const op = canOperateTasks.value
   const switchOn = isTaskSwitchOn(row)
+  // 「打开脚本」（issue #180，打开后编辑器是只读查看，和桌面点脚本名一样，所以不叫「编辑脚本」）：移动端卡片不显示命令，没有桌面命令列那个脚本名链接，从这里补一个入口。
+  // 只有命令里能认出脚本路径时才出现；脚本页最低要 operator，所以和其它操作一样按 op 收权限。
+  const hasScript = Boolean(splitTaskCommandDisplay(row.command).script)
   return [
     { key: 'toggle', label: switchOn ? '禁用' : '启用', danger: switchOn, success: !switchOn, visible: op },
     { key: 'edit', label: '编辑', visible: op },
+    { key: 'editScript', label: '打开脚本', visible: op && hasScript },
     { key: 'detail', label: '详情', visible: op || options.alwaysShowDetail === true },
     { key: 'logFiles', label: '日志文件' },
     { key: 'copy', label: '复制', visible: op },
@@ -1387,6 +1516,11 @@ function taskActionItems(row: any, options: { alwaysShowDetail?: boolean } = {})
 function onTaskAction(key: string, row: any) {
   if (key === 'toggle') handleToggle(row)
   else if (key === 'edit') openEdit(row)
+  else if (key === 'editScript') {
+    // 菜单项只在认出脚本时才显示，这里再取一次是防止点击前命令刚被轮询改掉
+    const script = splitTaskCommandDisplay(row.command).script
+    if (script) navigateToScript(script)
+  }
   else if (key === 'detail') openDetail(row)
   else if (key === 'logFiles') openLogFiles(row)
   else if (key === 'copy') handleCopy(row)
@@ -1721,10 +1855,10 @@ async function handleImport(event: Event) {
                 <!-- 与桌面排序下拉同一套「选中打勾」写法（下拉菜单 teleport 到 body，scoped 命中不到，故用内联色） -->
                 <el-icon
                   v-if="activeQuickSortKey === option.key"
-                  style="margin-right: 6px; color: var(--el-color-primary);"
+                  style="margin-right: 6px; color: var(--dd-accent-ink);"
                 ><Check /></el-icon>
                 <span v-else style="display: inline-block; width: 20px;"></span>
-                <span :style="activeQuickSortKey === option.key ? 'color: var(--el-color-primary); font-weight: 600;' : ''">
+                <span :style="activeQuickSortKey === option.key ? 'color: var(--dd-accent-ink); font-weight: 600;' : ''">
                   {{ option.label }}
                 </span>
               </el-dropdown-item>
@@ -1849,10 +1983,10 @@ async function handleImport(event: Event) {
                 <!-- 选中项用左侧 Check 图标 + 品牌色高亮（下拉菜单 teleport 到 body，故用内联色保证生效） -->
                 <el-icon
                   v-if="activeQuickSortKey === option.key"
-                  style="margin-right: 6px; color: var(--el-color-primary);"
+                  style="margin-right: 6px; color: var(--dd-accent-ink);"
                 ><Check /></el-icon>
                 <span v-else style="display: inline-block; width: 20px;"></span>
-                <span :style="activeQuickSortKey === option.key ? 'color: var(--el-color-primary); font-weight: 600;' : ''">
+                <span :style="activeQuickSortKey === option.key ? 'color: var(--dd-accent-ink); font-weight: 600;' : ''">
                   {{ option.label }}
                 </span>
               </el-dropdown-item>
@@ -1881,10 +2015,10 @@ async function handleImport(event: Event) {
                   <!-- 与上面排序下拉同一套「选中打勾」写法：下拉菜单 teleport 到 body，scoped 样式命中不到，故用内联色 -->
                   <el-icon
                     v-if="nameLabelPrefs[option.key]"
-                    style="margin-right: 6px; color: var(--el-color-primary);"
+                    style="margin-right: 6px; color: var(--dd-accent-ink);"
                   ><Check /></el-icon>
                   <span v-else style="display: inline-block; width: 20px;"></span>
-                  <span :style="nameLabelPrefs[option.key] ? 'color: var(--el-color-primary); font-weight: 600;' : ''">
+                  <span :style="nameLabelPrefs[option.key] ? 'color: var(--dd-accent-ink); font-weight: 600;' : ''">
                     {{ option.label }}
                   </span>
                 </el-dropdown-item>
@@ -1918,7 +2052,7 @@ async function handleImport(event: Event) {
         v-for="row in tasks"
         :key="row.id"
         class="dd-mobile-card task-card"
-        :class="{ 'task-card--pinned': row.is_pinned }"
+        :class="{ 'task-card--pinned': row.is_pinned, 'dd-running-flow': row.status === 2 }"
       >
         <!-- 卡片（v3.3.1，issue #143 C1）：首行「复选框 · 任务名 · 状态 · ···」，中间两行横排的时间字段，
              末行左侧上次结果、右侧「运行 / 停止」「日志」。类型 / 分组 / 订阅 / 自定义标签、命令、定时规则、耗时
@@ -1981,7 +2115,8 @@ async function handleImport(event: Event) {
           </div>
           <div class="dd-mobile-card__footer-actions">
             <!-- 「停止」与桌面 Split Button 的主体同色：issue #133 起从 warning 改成 danger（与「批量删除」一致） -->
-            <el-button v-if="canOperateTasks && row.status !== 2" type="primary" @click="handleRun(row)">运行</el-button>
+            <!-- 排队中（0.5）与运行中一样给「停止」（v4.0.6，issue #191）：排队中停止 = 取消排队 -->
+            <el-button v-if="canOperateTasks && row.status !== 2 && row.status !== 0.5" type="primary" @click="handleRun(row)">运行</el-button>
             <el-button v-else-if="canOperateTasks" type="danger" @click="handleStop(row)">停止</el-button>
             <el-button @click="openLogViewer(row)">日志</el-button>
           </div>
@@ -2005,15 +2140,22 @@ async function handleImport(event: Event) {
         :header-cell-style="{ background: 'var(--el-fill-color-light)', color: 'var(--el-text-color-regular)', fontWeight: 600, fontSize: '13px' }"
         :row-style="{ cursor: 'pointer' }"
         :row-class-name="getRowClassName"
+        @expand-change="handleExpandChange"
+        @row-click="handleRowClick"
       >
-        <el-table-column v-if="canOperateTasks" type="selection" width="40" />
-        <!-- 拖拽列：40px，与环境变量页同宽同形（那边是 .env-drag-col）。
-             只对有操作权限的账号渲染 —— 观察者拖不动，也不该白吃这 40px 列宽
-             （窄桌面三个弹性列已经在抢像素了）。
-             手柄按 sortableEnabled 置灰：按列排序 / 视图自带排序 / 只有一行 / 有任务正在运行时，
-             拖出来的位置要么刷新就被排序规则覆盖回去，要么落点根本算错（理由见 dragSortDisabledReason），
-             所以直接禁掉并用 tooltip 说明原因与出路。 -->
-        <el-table-column v-if="canOperateTasks" width="40" align="center" class-name="task-drag-col">
+        <!-- 展开行（v4.0 F5）：健康画像。组件只在展开时挂载，收起即卸载，不会在后台取数。
+             同一时刻只展开一行（handleExpandChange）；有展开行时拖拽排序暂停（理由见 dragSortDisabledReason）。 -->
+        <el-table-column type="expand" :width="isNarrowDesktop ? 28 : 32" class-name="task-expand-col">
+          <template #default="{ row }">
+            <div class="task-expand-body">
+              <TaskHealthPanel :task-id="row.id" />
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="canOperateTasks" type="selection" :width="isNarrowDesktop ? 34 : 40" />
+        <!-- 拖拽列：宽桌 40px、窄桌略收至 32px，把省出的像素让给任务名称列。
+             只对有操作权限的账号渲染 —— 观察者拖不动，也不该白吃这列宽。 -->
+        <el-table-column v-if="canOperateTasks" :width="isNarrowDesktop ? 32 : 40" align="center" class-name="task-drag-col">
           <template #default>
             <el-tooltip :content="dragSortHint" placement="top">
               <el-icon class="task-drag-handle" :class="{ 'is-disabled': !sortableEnabled }"><Rank /></el-icon>
@@ -2021,9 +2163,8 @@ async function handleImport(event: Event) {
           </template>
         </el-table-column>
         <!-- 三个弹性列按 min-width 的比例瓜分剩余宽度（EP 的分配规则）。
-             窄桌面改成 90 : 70 : 95：cron 表达式长度固定且短，全显出来价值最高；
-             命令是长路径，任何窄宽度下都得省略，让它少分一点最划算。 -->
-        <el-table-column label="任务名称" :min-width="isNarrowDesktop ? 90 : 80">
+             窄桌面把任务名称保底提至 140px，避免 1024px 级窗口下被挤压成 66px 读不清标题。 -->
+        <el-table-column label="任务名称" :min-width="isNarrowDesktop ? 140 : 120">
           <template #default="{ row }">
             <div class="task-name-cell">
               <div class="task-name-info">
@@ -2099,35 +2240,33 @@ async function handleImport(event: Event) {
             <span v-else class="text-muted">{{ getTaskTypeLabel(row.task_type) }}</span>
           </template>
         </el-table-column>
-        <!-- 窄桌面把「状态」「上次结果」收到刚好装下标签的宽度，省出的 36px 还给
-             名称/命令/定时规则三个弹性列，让 cron 表达式尽量不被省略号截断 -->
-        <el-table-column label="状态" :width="isNarrowDesktop ? 90 : 110" align="center">
+        <!-- 窄桌面把「状态」「运行时间」「上次结果」「操作」适当收紧，配合 compact 单元格左右 8px 内边距，
+             把省出的像素让给名称/命令/定时规则三个弹性列，缓解 1024px 级窗口的表格横向溢出 -->
+        <el-table-column label="状态" :width="isNarrowDesktop ? 82 : 110" align="center">
           <template #default="{ row }">
             <!-- 3 秒一轮的状态轮询会让这枚 tag 在 禁用中/排队中/运行中/空闲中 之间来回跳，
                  硬切时用户只看到文字忽然变了、不确定是自己看花眼还是真的变了。
                  out-in 让旧状态先淡出、新状态再淡入，变化本身有了可见的过程。
                  key 必须绑【状态值】：绑 row.id 的话同一行永远是同一个 key，节点被原地复用，
                  过渡一次都不会触发。 -->
-            <Transition name="dd-status-switch" mode="out-in">
-              <el-tag :key="row.status" :type="getStatusType(row.status)" size="small" :class="getStatusTagClass(row.status)">
-                <span v-if="row.status === 2" class="pulse-dot"></span>
-                {{ getStatusText(row.status) }}
-              </el-tag>
-            </Transition>
+            <!-- 运行中的流光圈挂在外层这个 inline-block 容器上：motion.scss 说明 tr 上 position 不可靠，
+                 而这一格的尺寸恰好等于标签，圈贴着标签边转，不改变行高。 -->
+            <span class="task-status-wrap" :class="{ 'dd-running-flow': row.status === 2 }">
+              <Transition name="dd-status-switch" mode="out-in">
+                <el-tag :key="row.status" :type="getStatusType(row.status)" size="small" :class="getStatusTagClass(row.status)">
+                  <span v-if="row.status === 2" class="pulse-dot"></span>
+                  {{ getStatusText(row.status) }}
+                </el-tag>
+              </Transition>
+            </span>
           </template>
         </el-table-column>
         <!-- 「运行时间」（issue #163）：原来的「最后运行」「下次运行」两列合成一列，单元格上下两行「上次 / 下次」。
-             原先窄桌面（<1600px）为省宽把「最后运行」整列 v-if 掉了，报告人在窄屏上就看不到上次运行；
-             合并后一列 184px 两档桌面都显示。宽度这么算：一行最长是「下次」(12px×2=24) + 间距 6 +
-             `MM-DD HH:mm:ss` 14 个等宽字符（JetBrains Mono 13px 约 7.8px/字，≈109）+ 间距 4 + schedule_hint 图标 14 ≈ 157px，
-             再加 .cell 左右各 12px 内边距 = 181px，取 184 留一点字体回落的余量；两行都 nowrap，宁可贴边也不折行。
-             比原来窄桌面单列「下次运行」的 160 多 24px，宽桌面则比两列合计 320 省出 136px。
-             sortable="custom" = 只出箭头、排序交给后端；prop 用 next_run_at（后端 sort_rules 的 field 名），
-             @sort-change 把它写进 quickSort（不另起一份排序状态）。按最后运行排序走工具栏排序下拉（quickSortOptions 的 last_run_* 两项）。 -->
+             宽桌面 184px；窄桌面配合紧凑字号与左右 8px 内边距收到 168px，仍保证单行不折行。 -->
         <el-table-column
           prop="next_run_at"
           label="运行时间"
-          width="184"
+          :width="isNarrowDesktop ? 168 : 184"
           align="center"
           sortable="custom"
         >
@@ -2158,7 +2297,7 @@ async function handleImport(event: Event) {
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="上次结果" :width="isNarrowDesktop ? 84 : 100" align="center">
+        <el-table-column label="上次结果" :width="isNarrowDesktop ? 76 : 100" align="center">
           <template #default="{ row }">
             <div class="last-run-result">
               <!-- 同一轮轮询里，任务跑完的那一刻这里会从「未运行」翻成「成功 / 失败 / 已终止」，
@@ -2170,6 +2309,23 @@ async function handleImport(event: Event) {
                 </el-tag>
               </Transition>
             </div>
+          </template>
+        </el-table-column>
+        <!-- 「最近 20 次」（v4.0 F5）：每次运行一根小柱，颜色按 成功 / 失败 / 已终止，高度按耗时。
+             数据由 loadRecentRuns 按整页 id 一次取回；窄桌面与移动端不显示这一列，也不发请求。
+             列宽 124 = 20 根 × 3px + 19 个 2px 间隙（98px）+ .cell 左右各 12px。 -->
+        <el-table-column v-if="showRecentRunsColumn" label="最近 20 次" width="124" align="center">
+          <template #default="{ row }">
+            <div v-if="recentRunBars[row.id]?.length" class="recent-runs-strip" :aria-label="`${row.name} 最近 ${recentRunBars[row.id]?.length} 次运行结果`">
+              <i
+                v-for="bar in recentRunBars[row.id]"
+                :key="bar.key"
+                :class="`is-${bar.tone}`"
+                :style="{ height: bar.height }"
+                :title="bar.title"
+              />
+            </div>
+            <span v-else class="text-muted">-</span>
           </template>
         </el-table-column>
         <!-- 窄桌面隐藏「耗时」：信息没丢，任务详情弹窗里有。 -->
@@ -2210,13 +2366,15 @@ async function handleImport(event: Event) {
                    「停止」主体从 warning 改成 danger（issue #133，与「批量删除」同色）。改的只是颜色：
                    主体仍是「点错代价最小」的那个操作（停止有二次确认、可以再点运行），DdSplitButton 的约定不受影响；
                    实心 danger 的 caret 中缝白线 global.scss 早已覆盖。 -->
+              <!-- 排队中（0.5）也换成「停止」（v4.0.6，issue #191）：排队中停止 = 取消排队，
+                   handleStop 里按 0.5 换成「取消排队」的确认文案。菜单本来就没有「运行」项，不会与主体重复。 -->
               <DdSplitButton
                 v-if="canOperateTasks"
-                :label="row.status === 2 ? '停止' : '运行'"
-                :type="row.status === 2 ? 'danger' : 'primary'"
+                :label="row.status === 2 || row.status === 0.5 ? '停止' : '运行'"
+                :type="row.status === 2 || row.status === 0.5 ? 'danger' : 'primary'"
                 size="small"
                 :items="taskActionItems(row)"
-                @click="row.status === 2 ? handleStop(row) : handleRun(row)"
+                @click="row.status === 2 || row.status === 0.5 ? handleStop(row) : handleRun(row)"
                 @command="(key: string) => onTaskAction(key, row)"
               />
               <!-- 观察者：运行/停止/启用/编辑/复制/置顶/删除全部无权（handler 里 ensureCanOperate 会直接拦下），
@@ -2326,13 +2484,13 @@ async function handleImport(event: Event) {
     margin: 0;
     font-size: 22px;
     font-weight: 700;
-    color: var(--el-text-color-primary);
+    color: var(--dd-text);
     line-height: 1.3;
   }
 
   .page-subtitle {
     font-size: 13px;
-    color: var(--el-text-color-secondary);
+    color: var(--dd-text-2);
     margin: 4px 0 0;
   }
 
@@ -2393,27 +2551,22 @@ async function handleImport(event: Event) {
   }
 }
 
-// 状态分段控件：对齐全站统一的 .dd-seg-group / .dd-seg-btn 观感（灰底槽 + 选中态白底品牌色 + 1px 描边）
+// 状态分段控件：统一接入 --dd-seg-* 排版级令牌，与全站 .dd-seg-group / .dd-seg-btn 保持同源观感
 .status-tabs {
   display: inline-flex;
-  background: var(--el-fill-color-light);
-  // 灰底槽取 control 档，与全站通用类 .dd-seg-group 以及槽内的 .status-tab 同档。
-  // 为什么不是 surface：槽 padding 3px，内侧曲率 = 槽圆角 - 3px。
-  // 槽取 control(6px) 时内侧曲率 3px < 项的 6px，选中项的白底角始终落在槽内侧曲线之内；
-  // 槽取 surface(10px) 时内侧曲率 7px > 6px，选中项的角会略微越过内侧曲线露出错位，方向是反的。
-  border-radius: var(--dd-radius-control);
+  background: var(--dd-seg-bg);
+  border-radius: var(--dd-seg-radius);
   padding: 3px;
   gap: 2px;
 }
 
 .status-tab {
   padding: 6px 14px;
-  // 槽内的分段项 → control 档，与灰底槽同档（理由见上面 .status-tabs 的注释）
-  border-radius: var(--dd-radius-control);
+  border-radius: var(--dd-seg-radius);
   // 透明描边占位，选中时只换 border-color，避免出现 1px 的尺寸跳动
   border: 1px solid transparent;
   background: transparent;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-seg-fg, var(--dd-text-2));
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -2424,12 +2577,13 @@ async function handleImport(event: Event) {
   white-space: nowrap;
 
   &:hover {
-    color: var(--el-text-color-primary);
+    color: var(--dd-text);
   }
 
   &.active {
-    background: var(--el-bg-color);
-    color: var(--el-color-primary);
+    background: var(--dd-seg-thumb-bg);
+    box-shadow: var(--dd-seg-thumb-shadow);
+    color: var(--dd-seg-active-fg);
     border-color: var(--el-border-color-lighter);
     font-weight: 600;
   }
@@ -2449,11 +2603,13 @@ async function handleImport(event: Event) {
   // 39px 本来就是左槽的 min-height，补上不会改变左槽高度，高度不变式照旧成立。
   min-height: 39px;
 
-  // 窄桌面再收 2px 间距。短文案之后 1280px 下实测内容宽 711.4px、左槽 712.1px，只剩 0.7px 余量，
-  // 窗口再窄 1px 就换行；这一排是 9 个子项 8 个 gap，8px→6px 省出 16px，余量回到约 16.7px。
-  // 判定源与短文案共用 isNarrowDesktop：文案长短是 JS 算的，媒体查询没法跟着它走。
-  // 注意对有操作权限的账号它【常驻 DOM】（见模板注释），所以哪怕没勾选，这一排也在按当前文案长度参与撑高左槽 ——
-  // 这正是勾选前后工具栏等高的原因，不是多余开销；观察者那边整支被 v-if 掉，不会白撑这份高度。
+  // 清掉 EP 默认 `.el-button + .el-button { margin-left: 12px }`，立即回收 7×12=84px，
+  // 消除 1280px 下的永久双行与折行后首项缩进 12px
+  :deep(.el-button + .el-button) {
+    margin-left: 0;
+  }
+
+  // 窄桌面再收 2px 间距。判定源与短文案共用 isNarrowDesktop：文案长短是 JS 算的，媒体查询没法跟着它走。
   &.is-narrow {
     gap: 6px;
   }
@@ -2461,7 +2617,7 @@ async function handleImport(event: Event) {
 
 .batch-actions__count {
   font-size: 13px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
   white-space: nowrap;
   cursor: default;
 }
@@ -2513,12 +2669,13 @@ async function handleImport(event: Event) {
   opacity: 0;
 }
 
-// 表格卡：无阴影，仅靠 1px 边框与页面底色区分（dd-fixed-page 下的 flex:1 + 内部滚动由全局规则接管）
+// 表格卡：吃主题描边宽度与卡片阴影（dd-fixed-page 下的 flex:1 + 内部滚动由全局规则接管）
 .table-card {
-  background: var(--el-bg-color);
+  background: var(--dd-surface-solid);
   // 表格容器 → surface 档
   border-radius: var(--dd-radius-surface);
-  border: 1px solid var(--el-border-color-lighter);
+  border: var(--dd-border-width, 1px) solid var(--dd-border);
+  box-shadow: var(--dd-shadow-card);
   overflow: hidden;
 }
 
@@ -2537,7 +2694,7 @@ async function handleImport(event: Event) {
 
 .task-name-text {
   font-weight: 500;
-  color: var(--el-text-color-primary);
+  color: var(--dd-text);
   min-width: 0;
 }
 
@@ -2546,7 +2703,7 @@ async function handleImport(event: Event) {
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--el-color-primary);
+  color: var(--dd-accent-ink);
   font: inherit;
   line-height: inherit;
   text-align: left;
@@ -2560,14 +2717,14 @@ async function handleImport(event: Event) {
     text-decoration-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
-    color: var(--el-color-primary-dark-2);
+    color: color-mix(in srgb, var(--dd-accent-ink) 75%, var(--dd-text));
     text-decoration: underline;
     text-decoration-thickness: 1px;
     text-underline-offset: 3px;
   }
 
   &:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--el-color-primary) 45%, transparent);
+    outline: 2px solid var(--dd-accent-ring);
     outline-offset: 2px;
     // 焦点环沿 border-radius 描边，跟着控件档走
     border-radius: var(--dd-radius-control);
@@ -2587,8 +2744,8 @@ async function handleImport(event: Event) {
   border-radius: var(--dd-radius-control);
 
   &--type {
-    background: rgba(64, 158, 255, 0.08);
-    color: var(--el-color-primary);
+    background: var(--dd-accent-soft);
+    color: var(--dd-accent-ink);
     border-color: transparent;
   }
 
@@ -2596,14 +2753,14 @@ async function handleImport(event: Event) {
   // 不上色的话用户只会当成「多了个重复标签」，也判断不出「显示设置」里该关哪个开关。
   // 配色全部吃 EP 语义色令牌 + color-mix，暗色主题下自动跟着变，不写死色值（design-system 硬规则 1）。
   &--group {
-    background: color-mix(in srgb, var(--el-color-success) 12%, transparent);
-    color: var(--el-color-success);
+    background: color-mix(in srgb, var(--dd-ok) 12%, transparent);
+    color: var(--dd-ok-ink);
     border-color: transparent;
   }
 
   &--subscription {
-    background: color-mix(in srgb, var(--el-color-warning) 12%, transparent);
-    color: var(--el-color-warning);
+    background: color-mix(in srgb, var(--dd-warn) 12%, transparent);
+    color: var(--dd-warn-ink);
     border-color: transparent;
   }
 
@@ -2615,7 +2772,7 @@ async function handleImport(event: Event) {
 .command-text {
   font-family: var(--dd-font-mono);
   font-size: 13px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
   // 两档桌面统一单行省略。操作列加宽到 172px 后宽桌面的命令列只剩 176px，
   // 长命令一换行就把行高从 23px 顶到 46px，正好把隐藏标签省下的高度又吃回去。
   // word-break 必须是 normal：按字符断行会让 text-overflow 失效。
@@ -2626,7 +2783,7 @@ async function handleImport(event: Event) {
   word-break: normal;
 
   .script-link {
-    color: var(--el-color-primary);
+    color: var(--dd-accent-ink);
     cursor: pointer;
     &:hover { text-decoration: underline; }
   }
@@ -2639,7 +2796,7 @@ async function handleImport(event: Event) {
 }
 
 .text-muted {
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
 }
 
 // 移动端卡片的「下次运行」值：时间 + 可能存在的 schedule_hint 警示图标并排一行，靠左排。
@@ -2674,7 +2831,7 @@ async function handleImport(event: Event) {
 .run-time-cell__label {
   margin-right: 2px;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
 }
 
 .schedule-hint-icon {
@@ -2685,12 +2842,12 @@ async function handleImport(event: Event) {
 
 // 定时任务没注册上 = 真故障，用警示色
 .schedule-hint-icon--fault {
-  color: var(--el-color-warning);
+  color: var(--dd-warn-ink);
 }
 
 // 手动 / 开机运行只是在陈述任务类型，本来就不该自动跑，用中性色，别喊狼来了
 .schedule-hint-icon--info {
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
 }
 
 .last-run-result {
@@ -2742,7 +2899,7 @@ async function handleImport(event: Event) {
 
 .pagination-total {
   font-size: 13px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
 }
 
 @media screen and (min-width: 769px) {
@@ -2779,19 +2936,19 @@ async function handleImport(event: Event) {
 }
 
 :deep(.el-table) {
-  // 边框统一走令牌，明暗自动适配（原写死浅灰会在暗色串色）
-  --el-table-border-color: var(--el-border-color-lighter);
+  // 行分隔线走内部分隔线令牌 --dd-divider，避免素白 clean 下外框 --dd-border: transparent 导致表格行线消失
+  --el-table-border-color: var(--dd-divider, var(--el-border-color-light));
 
   .el-table__header-wrapper th {
-    border-bottom: 1px solid var(--el-border-color-light);
+    border-bottom: 1px solid var(--el-table-border-color);
   }
 
   .el-table__row td {
-    border-bottom: 1px solid var(--el-border-color-lighter);
+    border-bottom: 1px solid var(--el-table-border-color);
   }
 
   .el-table__cell {
-    padding: 12px 0;
+    padding: var(--dd-table-cell-py, 9px) 0;
   }
 
   .el-table-column--selection .cell {
@@ -2808,24 +2965,42 @@ async function handleImport(event: Event) {
 //    不带 `.el-table` 只有 (0,2,1)，最右一格会退回普通底色；带上是 (0,3,1)，压得过。
 //    它仍输给 EP 的行 hover（0,3,2），悬停照常显示 hover 底色，别加 !important 去压。
 :deep(.el-table .task-row-pinned > td) {
-  background: color-mix(in srgb, #ffd66b 12%, var(--el-table-tr-bg-color));
+  background: color-mix(in srgb, var(--dd-warn) 9%, var(--el-table-tr-bg-color));
 }
 
 :deep(.task-row-pinned > td:first-child) {
-  box-shadow: inset 4px 0 0 #f5a623;
+  box-shadow: inset 4px 0 0 var(--dd-warn);
 }
 
-// ===== 窄桌面紧凑模式（视口 <1600px，由 isNarrowDesktop 挂 .is-compact）=====
-// 目标是把行高从 94~186px 压回 40px 上下。三件事一起做才有效，缺一件都会被最高的那格顶回去：
-//   1) 定时规则单行省略（不省略就是 3 行）。命令列的省略已提升到 .command-text 基态、两档桌面共用，
-//      所以这里不再重复声明；
-//   2) 名称行不再换行（配合模板里隐藏任务类型标签，多数行只剩一行文字）；
-//   3) 收紧单元格上下内边距。
+// ===== 窄桌面紧凑模式（视口 <1760px，由 isNarrowDesktop 挂 .is-compact）=====
+// 目标是把行高从 94~186px 压回 40px 上下，并在 1024px 级窗口下为任务名称列腾出空间。三件事一起做才有效：
+//   1) 定时规则单行省略（不省略就是 3 行）。命令列的省略已提升到 .command-text 基态、两档桌面共用；
+//   2) 名称行保持 wrap（配合模板里隐藏任务类型标签，多数行只剩一行文字）；
+//   3) 收紧单元格内边距与运行时间紧凑字号。
 // 列的隐藏在模板里做（v-if="!isNarrowDesktop"），不在这里用 display:none —— el-table 的
 // 列宽是 JS 算出来写进 <colgroup> 的，CSS 藏列只会留下一段空白，宽度并不会还给其它列。
 .table-card.is-compact {
   :deep(.el-table__cell) {
     padding: 6px 0;
+  }
+
+  :deep(.el-table__cell > .cell) {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  :deep(.task-expand-col > .cell),
+  :deep(.el-table-column--selection > .cell) {
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+
+  .run-time-cell .time-text {
+    font-size: 12px;
+  }
+
+  .run-time-cell__label {
+    font-size: 11px;
   }
 
   // 名称行保持 wrap：一旦改成 nowrap，标签（flex-shrink:0）会把任务名挤成 0 宽，
@@ -2852,8 +3027,17 @@ async function handleImport(event: Event) {
 // 置顶移动卡：与环境变量页 .env-card--pinned 同一套，只改边框色与左缘竖条、不改底色。
 // global.scss 的 `.dd-mobile-card` 是 (0,1,0)，这条 scoped 之后是 (0,2,0)，压得过。
 .task-card--pinned {
-  border-color: rgba(245, 166, 35, 0.28);
-  box-shadow: inset 4px 0 0 #f5a623;
+  border-color: color-mix(in srgb, var(--dd-warn) 28%, transparent);
+  box-shadow: inset 4px 0 0 var(--dd-warn);
+}
+
+// 置顶且运行中的移动卡：.dd-running-flow::before 沿外圈画 1.5px 流光边，
+// 这里让置顶橙色竖条轻微内移避开外圈流光，避免左侧双描边叠边冲突
+.task-card--pinned.dd-running-flow {
+  border-color: transparent;
+  box-shadow:
+    inset 2px 0 0 var(--dd-surface-solid),
+    inset 5px 0 0 var(--dd-warn);
 }
 
 // 移动卡片的任务名：同挂 .task-name-link（蓝字、点击打开日志文件）与全局 .dd-mobile-card__name（16px 单行省略）。
@@ -2889,7 +3073,7 @@ async function handleImport(event: Event) {
 
 // ===== 入场动画 =====
 // 只对卡片级容器（工具条 / 表格卡 / 移动列表）做克制的淡入上移 + 轻微错落；
-// 不给表格每一行做 stagger（行数多会卡）。时长走令牌，prefers-reduced-motion 时令牌自动降为 1ms 即等效关闭。
+// 不给表格每一行做 stagger（行数多会卡）。用 backwards 避免动画结束后永久残留 transform 破坏固定列/弹层层叠上下文。
 @keyframes dd-tasks-rise-in {
   from {
     opacity: 0;
@@ -2905,7 +3089,7 @@ async function handleImport(event: Event) {
 .task-mobile-toolbar,
 .table-card,
 .dd-mobile-list {
-  animation: dd-tasks-rise-in var(--dd-motion-page) var(--dd-ease-decelerate) both;
+  animation: dd-tasks-rise-in var(--dd-motion-page) var(--dd-ease-decelerate) backwards;
 }
 
 // 轻微错落：工具条先入，表格卡/移动列表略晚
@@ -2917,12 +3101,12 @@ async function handleImport(event: Event) {
 // 桌面拖拽手柄（与环境变量页 .env-drag-handle 同款）
 .task-drag-handle {
   cursor: grab;
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
   font-size: 16px;
   transition: color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
-    color: var(--el-text-color-secondary);
+    color: var(--dd-text-2);
   }
 
   &:active {
@@ -2936,13 +3120,68 @@ async function handleImport(event: Event) {
     opacity: 0.35;
 
     &:hover {
-      color: var(--el-text-color-placeholder);
+      color: var(--dd-text-3);
     }
   }
 }
 
 :deep(.task-drag-col) {
   padding: 0 !important;
+}
+
+// ===== v4.0 F5：运行中流光 / 「最近 20 次」小柱 / 展开行健康画像 =====
+// 状态格外层：尺寸贴着标签，运行中时挂 .dd-running-flow，流光圈沿标签边缘转，不改变行高
+.task-status-wrap {
+  display: inline-flex;
+  vertical-align: middle;
+  border-radius: var(--dd-radius-control);
+}
+
+// 运行中整行：淡主色底 + 首格左缘 3px 主色竖条（写法同上面的置顶行；两者同时成立时竖条取运行中）。
+// 底色用 background-image 叠一层，不动 background-color：固定列的 `background: inherit`、行 hover 底色都照常生效。
+:deep(.el-table .task-row-running > td) {
+  background-image: linear-gradient(var(--dd-accent-soft), var(--dd-accent-soft));
+}
+
+:deep(.el-table .task-row-running > td:first-child) {
+  box-shadow: inset 3px 0 0 var(--dd-accent);
+}
+
+// 最近 20 次：底对齐的一排细柱，旧 → 新从左到右
+.recent-runs-strip {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 24px;
+  vertical-align: middle;
+
+  i {
+    display: block;
+    width: 3px;
+    min-height: 4px;
+    border-radius: 1.5px;
+    background: var(--dd-ok);
+    opacity: 0.85;
+
+    &.is-err {
+      background: var(--dd-err);
+      opacity: 1;
+    }
+
+    &.is-warn {
+      background: var(--dd-warn);
+      opacity: 1;
+    }
+  }
+}
+
+// 展开行：EP 默认 20px 50px 的内边距太空，收到与表格单元格对齐；紧凑模式下的 6px 也不能套到这里
+.table-card :deep(.el-table__expanded-cell[class*='cell']) {
+  padding: 4px 16px 16px;
+}
+
+.task-expand-body {
+  min-width: 0;
 }
 </style>
 

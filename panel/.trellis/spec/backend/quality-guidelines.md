@@ -36,7 +36,7 @@ go test ./...
 如果本次修改没有对应测试覆盖点，也要在结果里明确说明还有哪些残余风险。
 
 - 用例修改任何包级全局，必须用 `t.Cleanup` 还原；能在 `testutil.SetupTestEnv` 里统一重置的优先放那里。
-- `testutil.SetupTestEnv` 在进入与退出时都会把 middleware 可信代理重置回默认私网段；想验证「可信代理改窄后的行为」的用例，必须在 `SetupTestEnv` **之后**自己配置。
+- `testutil.SetupTestEnv` 在进入与退出时都会把 middleware 可信代理重置回默认值——v3.4.4 起默认**只信任本机**（`127.0.0.1/32`、`::1/128`）。用例要模拟「私网反代转发」时，必须在 `SetupTestEnv` **之后**显式 `middleware.ConfigureTrustedProxyCIDRs("192.168.0.0/16")`，并在 `t.Cleanup` 里 `ConfigureTrustedProxyCIDRs("")` 还原；别依赖「私网默认可信」。
 
 ---
 
@@ -1308,6 +1308,9 @@ pythonVersion.value = resolveDisplayPythonVersion(
 - Alpine 的 `latest-3.10`、`latest-3.11`、`latest-all` 只发布 `amd64 / arm64`；如果某个平台没有 python-build-standalone 资产，脚本必须失败而不是回退成错误版本。默认 `latest` / `latest-full` 可以在 32 位平台使用经过小版本校验的发行版 Python 3.12。
 - Debian 所有变体和 Alpine 64 位变体只使用 `/opt/daidai-python` 独立运行时；all 镜像只能有三套目标 Python，不能再附带系统 Python。
 - 六个旧无连字符浮动标签和 Debian 旧固定版本格式必须与新标签由同一个 build-push 矩阵项推送，不能增加重复构建任务。
+- 镜像内置 nginx 必须过版本门禁（v3.4.5 起，NGINX2Root）：Alpine 在第一个 `apk add` 的同一 RUN 里用 `apk list -I nginx` 取包版本（`nginx -v` 看不出 `-rN`），`apk version -t` 只有 `=` / `>` 放行；Debian 的 nginx 走 nginx.org stable 源（Pin 900），门禁用 `dpkg --compare-versions ... ge`。门禁一律 fail-closed，取不到版本也算失败。
+- 门禁下限只能往上调。上游出新的 nginx 安全版本时，同时改门禁下限和该 RUN 的文本：release 用 registry inline cache，RUN 文本不变且基础镜像 digest 不变时会复用旧的包安装层。
+- nginx.org 的 Debian 源只有 amd64 / arm64；Debian 镜像要加平台，先确认源里有该架构。
 - 精简镜像的页面手动更新、静默自动更新和 `ddp update` 统一调用 Watchtower HTTP API；请求必须使用 `async=true` 并精确限定当前容器，202 纯文本响应也属于“已接管”成功态。
 - Watchtower 只能刷新容器当前镜像引用。官方固定版本标签和 digest 必须禁用一键/自动更新并提示切换到同族浮动标签，不能把“请求已接管”误报成能够跨版本升级。
 - Compose 的实际 `image` 与容器内 `IMAGE_NAME` 必须共用 `DAIDAI_PANEL_IMAGE`；Watchtower API 地址使用稳定服务名 `http://watchtower:8080`。
@@ -1322,6 +1325,7 @@ pythonVersion.value = resolveDisplayPythonVersion(
 - `PYTHON_RUNTIME_VERSION` 不是 `3.10|3.11|3.12` -> 构建失败，不得回退到 3.12。
 - 独立 Python patch 版本、pip 或 venv 校验失败 -> 构建失败，不得发布该标签。
 - 64 位或 Debian 镜像检测到系统 `python3` -> 构建失败，防止双 Python 回归。
+- nginx 包版本低于门禁下限或取不到 -> 构建失败。某个架构因发行版构建机滞后而失败时，等上游补齐后 `gh run rerun --failed`，不要删门禁；`docker-debian` 依赖 `docker-alpine`，而 `release` 先于 Docker 任务发出 Release，所以要等所有架构都有修复包再打 tag。
 - 精简镜像检测到 Go、gofmt、Docker CLI、wget 或编译链 -> 构建失败。
 - Watchtower 缺 URL / token -> 禁用手动触发并给出缺失配置提示；定时轮询状态仍可展示。
 - 官方固定版本标签或 digest 使用 Watchtower -> 禁用一键 / 自动更新，提示切换到同族浮动标签。
@@ -1909,7 +1913,10 @@ if closeAt := findClosingQuote(value[1:], quote); closeAt < 0 {
 - 失败分级要精确：基线没落盘 = bootstrap 压根没跑（绝大多数用户没有全局 `task_before.sh`），必须**完全静默**；基线在但最终快照缺失 = 钩子跑了而 `trap` 没能落盘（用户自己装了 EXIT trap，或进程被 SIGKILL），必须**出声**，否则用户以为 `export` 生效了。
 - **新增任何「面板自己打进任务日志」的元信息行（`[前置脚本环境变量] …`、`[前置脚本执行失败: …]`、`[后置脚本执行失败: …]`、v3.3.6 修复 A 的 `[已结束残留的后台进程：…]` 等），必须同步登记到 `task_executor.go` 的 `panelMetaLinePrefixes`**，否则它会混进任务成功通知的日志摘录（`summarizeTaskSuccessOutput`，上限 30 行 / 1500 字符），把用户真正想看的脚本输出挤掉。这个失败模式同样是静默的：任务照常成功，只是通知里看不到有用内容。
   失败摘要（`summarizeTaskFailureOutput`）**不整体套** `isPanelMetaLine`：「[脚本进程被信号终止：…]」这类行对诊断有用。新增的行如果会落在失败输出末尾、干扰失败摘要（Python 摘要认不出最后一行的异常、通用摘要的「上下文」取成这行提示），
-  要另在 `normalizeTaskFailureLines` 里按前缀单独丢掉（TrimSpace 之后比前缀），目前只有 `[已结束残留的后台进程：` 这一种（v3.3.6）。
+  要另在 `normalizeTaskFailureLines` 里按前缀单独丢掉（TrimSpace 之后比前缀），目前有 `[已结束残留的后台进程：`（v3.3.6）、`[按账号并发]`、`[指定账号]`（v4.0.3）三种。
+  **打在脚本输出之前的说明行同样要丢**（v4.0.3 #187 的 conc / desi 账号说明）：脚本没输出就失败时，整条失败摘要会只剩这行说明；
+  脚本只打一行错误时，通用摘要的「上下文」会取成这行说明。这类行还要在 `service.PickAttentionDetail` 里按前缀跳过（同样不整体套 `isPanelMetaLine`），
+  否则「需要关注」的详情会显示它。测试见 `script_runner_account_notice_test.go` 的 `TestTaskAccountModeNoticeExcludedFromFailureSummary` / `TestPickAttentionDetailSkipsAccountModeNotice`。
 
 ### 4. Validation & Error Matrix
 
@@ -3265,7 +3272,11 @@ var quarantinedScriptDirNames = map[string]bool{
 - 2FA 挑战响应含 captcha 上下文字段
 - 2FA 中间态**不**产生失败登录日志，totp 错误**会**产生
 - 两个路由前缀限流各自独立计数
-- 现成工具：`service.GenerateCurrentTOTPForTest`
+- 现成工具：`service.GenerateCurrentTOTPForTest`；v3.4.4 起还有 `GenerateNextTOTPForTest`（下一个时间步的码）
+- 🔴 v3.4.4 起 TOTP **一码一次**：`service.ValidateUserTOTP` / `VerifyAndEnableTwoFactor` 校验通过即记下该用户已用的时间步（进程内，`step > lastUsed` 才算数，校验与记录在同一把锁里）。
+  所以同一用例里「启用 2FA → 用同一个码登录 / 关闭」会 401/400；第二步要用 `GenerateNextTOTPForTest`。
+  前端凡是「把码交给后端且后端已验过」之后还留着弹窗允许重试的（例：添加通行密钥的 begin 成功后用户取消系统弹窗），**必须清空验证码框并提示换新码**，否则重试必回 `invalid_totp`。
+  `POST /security/2fa/setup` 在 2FA 已启用时回 400，不能借它绕过「关闭需验证码」。
 - ⚠️ 测账号锁定时**直接播种 `model.LoginAttempt` 行**，不要连发 5 次错误登录——
   第 6 个请求会先被 `RateLimit(5, time.Minute)` 挡住并返回**同样的 429**，
   断言就变成在测限流器而不是锁定逻辑。
@@ -3939,40 +3950,181 @@ case <-timer.C:
 
 - HTTP：`POST /api/v1/mcp`（兼容 `POST /api/mcp`），Streamable HTTP，Stateless + JSONResponse
 - stdio：`ddp mcp`（`RemoteDispatcher`，把工具调用转成对本机面板的 HTTP 请求）
-- 构建入口：`func BuildServer(dispatcher Dispatcher, allowMutations bool) *mcp.Server`
-- 配置键：`mcp_enabled`、`mcp_allow_mutations`（分组 `mcp` / 「MCP 服务」）
+- 构建入口：`func BuildServer(d Dispatcher, allowMutations, allowExec bool) *mcp.Server`（v4.0.4 起三档）
+- 配置键：`mcp_enabled`、`mcp_allow_mutations`、`mcp_allow_exec`（分组 `mcp` / 「MCP 服务」），都属于「安全开关」，见下一节。
+- 身份判定：`mcptools.ScopesAllowMCP(scopes string) bool`（HTTP 与 stdio 共用）；执行档标记：`mcptools.IsExecCall(ctx)`；
+  运行时变量名单：`mcptools.IsRuntimeEnvName(name string) bool`。
 
 ### 3. Contracts
 
-- **两级开关**：`mcp_enabled=false` → 403；`mcp_allow_mutations=false` → 只注册只读工具（v3.3.5 起 16 个，以 `server/mcptools/server.go` 的 `readToolNames` 为准），写类工具**不存在**（不是注册了再拒绝，避免 AI 反复试）。
-- 鉴权走 Open API 应用凭据（Basic `app_key:app_secret`）或登录 Bearer；**权限范围仍由应用的 scope 决定**，工具不得绕过接口层自己查库。
+- 🔴 **身份只认开放 API 应用（v4.0.4，取证事件 incident-20261129）**：`/api/v1/mcp`（含兼容 `/api/mcp`）只接受 Basic `app_key:app_secret`
+  或 `app:` 开头的应用令牌。网页 / APP 登录令牌、脚本令牌（含 notify-only）一律 403，不暴露工具列表。
+  起因：攻击者用正确密码登录后开了 MCP，拿**登录令牌**以管理员身份调 MCP，而 `api_call_logs` 只记应用令牌，这些调用一条都没留下。
+- 应用 scopes 里必须**整项**有 `mcp`；`*` **不算**（与 `appScopeAllowed` 口径刻意不同，不要复用它）。stdio `ddp mcp` 启动时与每次调用前（`mcpSwitchGuard`）都要重查应用存在、启用、含 `mcp`。
+- **三档开关**：`mcp_enabled=false` → 403；只开 MCP → 只读 16 个；再开 `mcp_allow_mutations` → +写入 20 个；再开 `mcp_allow_exec` → +执行 8 个
+  （`run_code` `run_script` `save_script` `rollback_script` `create_task` `update_task` `create_subscription` `update_subscription`，
+  任务命令与订阅 pre/hook 都是任意 shell）。名单以 `server/mcptools/server.go` 的 `readToolNames` / `writeToolNames` / `execToolNames` 为准；
+  没开的档**不注册**（不是注册了再拒绝）。执行档要求写入档也开着。
+- **应用身份调不到的工具不进工具集**：回放的路由只挂 `RequireAdmin`、没挂 `OpenAPIAccess` 的（`delete_backup`、`restore_backup`）v4.0.4 已删。新增工具前先确认它回放的路由对应用令牌可达。
+- **写入档不能碰影响运行时的变量**：创建、修改（`update_env` 只传 id 时先查原名，改名时新旧名都查）、导入、批量启用这些名字时，没开执行档一律拒绝：
+  整名 `NODE_OPTIONS` `NODE_PATH` `BASH_ENV` `ENV` `PATH` `SHELLOPTS` `PS4` `PROMPT_COMMAND` `PYTHONPATH` `PYTHONSTARTUP` `PYTHONHOME` `PYTHONINSPECT`
+  `PERL5OPT` `PERL5LIB` `PERLLIB` `RUBYOPT` `RUBYLIB` `JAVA_TOOL_OPTIONS` `_JAVA_OPTIONS` `JDK_JAVA_OPTIONS`，前缀 `LD_` `DYLD_` `BASH_FUNC_` `GIT_`（不区分大小写）。
+  原因：`NODE_OPTIONS=--import=data:...` 这类写法让「改环境变量」直接等于「执行代码」，不拦住三档就形同虚设。
+- 🔴 **MCP 输出里 env 的 value 一律遮蔽**（`MaskEnvValue` + `value_masked: true`，含写工具回显），不再按名字判断；`list_envs` 关键词不按值匹配；
+  `import_envs` 拒绝导回遮蔽值。按名字猜的规则在事件里只遮住 23 个变量名中的 6 个（`elmck`、`sfsyUrl` 都是明文）。网页端的 `envSecret.ts` 仍按名字判断显示，与 MCP 不再同口径。
 - 工具调用在进程内走 `engine.ServeHTTP` 派发到既有 handler，**不复制业务逻辑**：接口改了行为，工具自动跟上。
-- `list_envs` 必须与 Web 同口径遮蔽敏感值（`server/handler/envsecret.go` ↔ `web/src/utils/envSecret.ts`），否则「网页上打码、AI 一问就明文」。
-- 每次请求现读配置（不进 `reloadRuntimeConfigKeys`），关掉开关立即生效。
+- 每次请求现读配置（不进 `reloadRuntimeConfigKeys`），关掉开关立即生效；stdio 守卫每次调用前重读三个开关，执行类调用（`IsExecCall`）还要查 `mcp_allow_exec`。
 - 跨域：MCP 端点必须校验 Origin，外站 Origin 一律 403。
 
 ### 4. Validation & Error Matrix
 
 - `mcp_enabled=false` → 403，不暴露工具列表。
-- 凭据错误 / 缺失 → 401。
+- 凭据错误 / 缺失 / 应用禁用或不存在 → 401。
+- 登录令牌、脚本令牌 → 403「MCP 只接受开放 API 应用凭据（Basic app_key:app_secret 或应用令牌），不接受登录令牌」。
+- 应用不含 `mcp`（含只有 `*`）→ 403「该应用未授权 MCP：请在「开放 API」中为它勾选「MCP 接入」」。
 - 外站 Origin → 403。
-- 写开关关闭时调用写工具 → unknown tool（工具根本没注册）。
-- 应用缺少对应 scope → 工具返回错误，与直接调接口一致。
+- 未开的档调用对应工具 → unknown tool（工具根本没注册）；stdio 运行中关掉档位 → 明确错误。
+- 写入档改运行时变量 → 工具错误「环境变量 X 会影响脚本的运行方式，MCP 修改它需要开启「允许执行代码类工具」」。
+- 应用缺少对应模块 scope → 工具返回错误，与直接调接口一致。
 
 ### 5. Tests Required
 
-- 开关矩阵：关/只读/读写三档下的工具数（v3.3.5：403 / 16 / 46，即 `readToolNames` 16 个 + `writeToolNames` 30 个；数字随名单变，断言按名单逐个核对：
-  `TestReadOnlyServerListsExactlyTheReadTools`、`TestMutationServerAddsWriteToolsWithAnnotations`）与写工具可见性。
-  `web/src/views/api-docs/apiData.ts` 的 MCP 条目里写死了「共 N 个工具 / M 个查询类 / K 个写入类」与工具表，增删工具时手工同步（没有测试守着）。
-- 鉴权：Basic、Bearer、错误 secret、无凭据、外站 Origin。
-- `list_envs` 遮蔽与 Web 实现逐字对齐（同一组样例）。
-- `ddp mcp` stdio：initialize → tools/list → 一次真实工具调用。
+- 档位矩阵：关 / 只读 / 写入 / 执行四态下的工具清单，按三份名单逐个核对（`server_test.go` 的 `connectTestClientTiers`）。
+  `web/src/views/api-docs/apiData.ts` 与 `docs/mcp.md` 写死了工具数与工具表（v4.0.4：16 + 20 + 8 = 44），增删工具时手工同步（没有测试守着）。
+- 鉴权：Basic、应用 Bearer、登录 Bearer（403）、脚本令牌与 notify-only（403）、只有 `*` 的应用（403）、错误 secret、无凭据、外站 Origin。
+- 运行时变量名单覆盖 create / update（只传 id、改名）/ import / batch enable 四条路径（`runtime_env_guard_test.go`）。
+- 所有返回 env 的工具都遮蔽，普通变量名也遮蔽。
+- `ddp mcp` stdio：initialize → tools/list → 一次真实工具调用；应用去掉 mcp 后下一次调用报错。
 - 修改后至少运行：
 
 ```bash
 cd server
 go test ./mcptools ./handler -run "MCP|Mcp" -count=1
 go test ./...
+```
+
+---
+
+## 场景：安全开关、二次验证与系统命令行（v4.0.4，取证事件 incident-20261129）
+
+### 1. Scope / Trigger
+
+- 触发：修改 `server/handler/security_switches.go`、`handler/config.go` 的拦截、`handler/system_console.go` 的开关 / 审计、
+  `service/backup_runtime.go` 恢复 system_configs 的那段，或新增任何「开了就能执行代码 / 对外暴露能力」的开关时必须看本节。
+- 原因：事件里攻击者凭密码登录（没开 2FA）后，自己在设置页打开 MCP、在系统命令行以容器 root 跑了 35 条命令。2FA 只保护登录接口，
+  一个被盗的会话就能把这些能力全部打开。
+
+### 2. Signatures
+
+- `PUT /api/v1/system/security-switches`（`JWTAuth` + `RequireUserToken` + `RequireAdmin`，注册在 `ConsoleHandler.RegisterRoutes`，因为关命令行要停同一实例的运行表）
+- 安全开关四个键：`mcp_enabled`、`mcp_allow_mutations`、`mcp_allow_exec`、`console_enabled`（`model.ConsoleEnabledConfigKey`，默认 false）
+- `GET /system/console/meta` 响应多 `enabled`；审计 action `security_switch.update`
+
+### 3. Contracts
+
+- 请求 `{"mcp_enabled"?,"mcp_allow_mutations"?,"mcp_allow_exec"?,"console_enabled"?: bool,"password"?,"totp_code"?: string}`，省略不改；
+  成功 200 `{"message":"已保存","data":{四个键的最终状态}}`。
+- **只要有一项 false→true**：必须验当前用户密码；开了 2FA 还要 `totp_code`（`service.ValidateUserTOTP`，与登录共用防重放）。只关不开不验证。
+- 依赖：最终状态 mutations 要求 MCP 开、exec 要求 mutations 开。关父开关时子开关一并关；**开父开关而请求没提子开关时，子开关置 false**
+  （老版本关 MCP 不会顺带关写入，库里可能留着 `mcp_enabled=false, mcp_allow_mutations=true`，否则写入档会悄悄生效而审计 / 提醒只写了「MCP 服务」）。
+- 失败计数：同一用户 15 分钟内连续 5 次验证失败锁 15 分钟；整个验证过程用 `securitySwitchVerifyMu` 串行，否则并发请求会在第一次记账前全部越过锁定判断。
+- 有开启项时异步 `service.SendNotification`（只发「默认推送」渠道）：账号、时间、`ResolveClientIP`、开启了哪几项。
+- `console_enabled` true→false 立即停掉所有在跑的命令行进程。
+- 通用配置接口：`POST /configs`、`PUT /configs/batch` 带这四个键且值不变 → 忽略该项照常保存其它；值要变 → 整个请求 400、什么都不写；`DELETE /configs/:key` 一律 400。
+- 恢复备份保留这四个键的当前值（`shouldSkipRestoredSystemConfigKey`）。
+- 命令行：`console_enabled=false` 时 run 回 403；查看日志 / 停止 / 清除不受影响。安全审计记**完整命令**（`auditDetailMaxRunes` 8192），面板日志仍截断并注明「完整命令见安全审计」。
+
+### 4. Validation & Error Matrix（一律不回 401：网页拦截器会把 401 当登录失效）
+
+- 缺密码 → 400 `password_required`；密码错 → 400 `invalid_password`；缺验证码 → 400 `two_factor_required`；验证码错 → 400 `invalid_totp`
+- 依赖不满足 → 400 `invalid_switch_combo`（文案按情况二选一：「请先开启 MCP 服务」/「请先开启允许写入」，前端按 code 判断）
+- 第 6 次起 → 429 `too_many_attempts`；锁定期间关闭开关仍可用
+- 通用配置接口改安全开关 → 400 `security_switch_protected`；命令行未开 → 403 `console_disabled`
+
+### 5. Good / Base / Bad Cases
+
+- Good：管理员输密码 + 验证码打开命令行，默认渠道收到带 IP 的提醒，审计一条「开启了系统命令行」。
+- Base：只关不开，不弹验证框，直接生效。
+- Bad：被盗会话调 `PUT /configs/batch {"mcp_enabled":"true"}` 绕过验证——必须 400 且库里不变。
+
+### 6. Tests Required
+
+- `security_switches_test.go`：验证顺序、2FA 与防重放、依赖与级联（含「开父未提子」）、并发 12 次恰好 5 个 400 + 7 个 429、审计与最终状态。
+- 通用配置三个入口的拦截与「值不变忽略」；恢复备份保留开关（`backup_restore_security_switches_test.go`）。
+- 命令行：开关关闭时 run 403、meta.enabled、审计完整命令、关开关时停掉在跑进程（依赖 bash 的用例要 `-v` 确认没被跳过）。
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```go
+// 先判断锁定，再在锁外跑 bcrypt，失败后才记账：一批并发请求全部越过锁定
+if locked(user) { return 429 }
+ok := bcrypt.CompareHashAndPassword(...)
+```
+
+#### Correct
+
+```go
+securitySwitchVerifyMu.Lock()         // 整个「判断锁定 → 验证 → 记账」串行，这个接口很少调用，串行没有代价
+defer securitySwitchVerifyMu.Unlock()
+```
+
+---
+
+## 场景：按账号拆分时的派生脚本令牌（v4.0.4，#187）
+
+### 1. Scope / Trigger
+
+- 触发：修改 `service/script_token_account_scope.go`、`script_runner.go` 的 conc / desi 分支、`handler/env.go` 的 `applyScriptAccountScope`，
+  或新增会返回环境变量值 / 按 id 改变量的接口时必须看本节。
+- 原因：`conc` 下进程环境里只有一个账号，但脚本带着 `DAIDAI_TOKEN` 调 `GET /envs` 重新读了全部账号，三个进程都跑了账号 1。
+
+### 2. Signatures
+
+- `service.IssueAccountScopedScriptToken(processEnv map[string]string, envName string, accountValues []string) (*ScriptTokenInfo, error)`
+- `service.LookupScriptTokenAccountScope(jti string) *ScriptTokenAccountScope`（变量名 + 允许的行 ID，内存表）
+- `handler.applyScriptAccountScope(c, query)`：条件 `(name <> ? OR id IN ?)`，允许列表为空时 `name <> ?`
+
+### 3. Contracts
+
+- 只从 `internal-script-notify`、非 notify-only、未过期的 access 令牌派生；用户名 / 角色照抄，有效期在签名前一刻按原令牌剩余时间重算（不能比原令牌晚）。
+  把进程环境里所有「值等于原令牌」的变量换成派生令牌。JWT 里不放 cookie 值。
+- conc 每个账号进程一枚、desi 一枚；`defer` 吊销（先拉黑再删登记，没有「有效却没范围」的空窗）；面板关停由 `revokeUnsettledScriptTokens` 兜底。
+- 允许的行在签发时查库算好：该变量名下已启用、整行值或按 `&` 拆分后含分到账号的行。行值不裁剪（一条拼多账号的整行原样）。
+- 套用范围的接口：`GET /envs`（在 keyword、分页计数之前）、`/envs/:id`、export、export-all、export-files，以及按 id 的写接口
+  （`PUT /:id`、`DELETE /:id`、enable / disable、move-top / cancel-top）——范围外的行一律当不存在（404）。`by-name` 与 batch 不变。
+- 签发失败只记日志，进程照旧用本次运行的令牌，任务不受影响。
+
+### 4. Validation & Error Matrix
+
+- 带范围令牌读 / 按 id 改范围外的行 → 404；其它变量名、网页登录、应用令牌、普通脚本令牌行为不变。
+- notify-only 运行令牌 → 不派生。
+
+### 5. Good / Base / Bad Cases
+
+- Good：6 条同名 `JD_COOKIE`、`conc JD_COOKIE 1-3`，三个进程 `GET /envs?keyword=JD_COOKIE` 各只看到自己那一行，分页总数为 1。
+- Base：一条 `a&b&c` 拆三个账号 → 每个进程看到的仍是那一整行（已知限制，`docs/script-api.md` 写明）。
+- Bad：在 Go 里拿结果切片过滤再返回——分页总数会错；要在 SQL 条件里过滤。
+
+### 6. Tests Required
+
+- `script_token_account_scope_test.go`：派生身份与有效期、换掉两个令牌变量、notify-only 不派生、关停兜底、conc / desi 端到端（3 个进程 3 枚不同令牌、结束即吊销）。
+- `env_account_scope_test.go`：`all=1`、keyword（OR 条件绕不过过滤）、分页总数、`/:id` 404、三种导出、按 id 写接口 404 且库不变、无范围令牌不受影响。
+
+### 7. Wrong vs Correct
+
+#### Wrong
+
+```go
+query.Count(&total).Offset(off).Limit(size).Find(&rows)
+rows = filterByScope(rows) // 查完再在 Go 里过滤：total 和分页都还是过滤前的
+```
+
+#### Correct
+
+```go
+query = applyScriptAccountScope(c, query) // 先在 SQL 条件里套范围，再拼 keyword、Count、分页
 ```
 
 ---
@@ -5273,7 +5425,7 @@ go func() {
 - 🔴 ctx 取消分支 return 之前**必须先写终止事件再 Flush**。干净结束的响应不会触发网页 `sse.ts` 的任何回调，日志弹窗、日志管理、依赖页只认 `done` 与 `onError`，会静默卡在「运行中」。
   原来被 SIGKILL 是异常断开、会走 `onError`，所以漏发是新设计才会引入的回退。客户端自己断开时这次写入只是写失败，无副作用。
   - 实时日志 `GET /logs/:id/stream`：`event: done` + `data: reconnect`（与会话撤销同口径；网页与 APP 去重连，面板没起来就走各自的出错收口）。三个分支都要：
-    TinyLog 实时分支的 `ctx.Done`、排队中短轮询的 `ctx.Done`、运行中却没有 TinyLog 的 `c.Stream` 轮询分支（典型是 conc 模式 / 抑制实时输出的任务）。
+    TinyLog 实时分支的 `ctx.Done`、排队中短轮询的 `ctx.Done`、运行中却没有 TinyLog 的 `c.Stream` 轮询分支（v4.0.5 起 conc 也建 TinyLog，只剩状态停在运行中却没建实时日志的异常情况）。
     `c.Stream` 只认客户端断开、不认 ctx：**每轮开头**判 `c.Request.Context().Err() != nil`，两轮之间的 500ms 等待也 `select` ctx，否则要轮询满 60 秒。
   - 依赖安装输出 `GET /deps/:id/log-stream`、订阅拉取输出 `GET /subscriptions/:id/pull-stream`：**同样**是 `event: done` + `data: reconnect`，三条流同值。
     🔴 不能发 `timeout`：APP 的依赖页、订阅页（从仓库最早的 tag v1.0.2 起）把 `reconnect` 以外的 `done` 都当成完成，收到 `timeout` 会显示绿色「安装完成 / 拉取完成」，是假成功；
@@ -6346,3 +6498,287 @@ if claims.NotifyOnly && !(c.Request.Method == http.MethodPost && notifyOnlyAllow
 
 - 以后新增解析令牌的入口（JWTAuth 与 MCP 之外），必须同样检查 `NotifyOnly`；新增执行任务的路径，必须传 `TaskRuntimeEnvScope(task)`；
   内置 helper 将来要调新接口时，先把它加进放行表，否则「指定」任务里的通知会被 403。
+
+---
+
+## 场景：公开入口的客户端 IP、限流与防重放（v3.4.4，安全审计 H-1 / H-2 / M-1 / M-2）
+
+### 1. Scope / Trigger
+- 新增或修改任何**免登录入口**（登录、触发链接、企业微信回调、开放 API 取令牌）、任何**按客户端 IP 判定**的逻辑（限流、锁定、白名单、登录日志）时适用。
+
+### 2. Signatures
+- 客户端 IP：`middleware.ResolveClientIP(c)`；可信代理默认 `netutil.DefaultTrustedProxyCIDRs()` = `127.0.0.1/32`、`::1/128`（旧默认含三个私网段，见 database-guidelines「一次性标记」）。
+- 登录用户名口径：`handler.Login` 入口 `username := validator.SanitizeString(req.Username)`，锁定 / 验证码 / 失败计数 / 登录日志 / 清计数 / `authService.Login` 全用它；`loginAttemptUsername` 先 TrimSpace 再截断。
+- 触发链接：`OpenAPIHandler.acceptTaskTrigger(taskID)`，同一任务受理后 10 秒冷却（`taskTriggerCooldown`），只在受理时写时间。
+- 企业微信回调：验签后 `timestamp` 偏差 > 300 秒 → 401；`sha256(trigger.ID|timestamp|nonce|encrypt)` 与 `trigger.ID|MsgId` 两种指纹 10 分钟去重，命中回 200 空串不执行。
+
+### 3. Contracts
+- 容器内 nginx 经回环转发，`X-Forwarded-For` 最右侧是 nginx 看到的对端；宿主机反代后面的用户要自己把反代地址填进「可信代理 CIDR」，否则全员共用反代 IP。
+- 触发链接验签后按 subject `app:<app_key>` 回查应用：不存在 / 已禁用 → 与票据无效同一口径 401「链接已失效」；任务 `Status == TaskStatusDisabled` → 403。
+
+### 4. Validation & Error Matrix
+- 私网对端 + 伪造 XFF → 取对端地址（白名单 403、日志记对端）
+- `"admin "` 在 `"admin"` 被锁后 → 429 `account_locked`
+- 触发链接 10 秒内第二次 → 429「操作太频繁」；垃圾票 → 401，**不占任何额度**
+- 企业微信旧报文（>300s）→ 401；同报文 / 同 MsgId 重投 → 200 空串、不执行
+
+### 5. Good/Base/Bad Cases
+- Good：限流放在鉴权 / 验签**之后**，key 是已认证的资源（任务 ID）。
+- Base：登录限流按 IP（`RateLimit(5, time.Minute)`），这是唯一可接受的「验证前按 IP 限流」，因为登录本身就是验证。
+- Bad：在验签前用共享 key（IP）挂 `middleware.RateLimiter`——反代后面所有人共用一个 IP，匿名请求就能让全员一直 429。
+
+### 6. Tests Required
+- `middleware/client_ip_default_trust_test.go`：默认配置下 192.168 / 10 / 172.17 对端伪造 XFF 不生效；回环对端取 XFF 最右侧非可信地址。
+- `handler/auth_login_hardening_test.go`：带空白的用户名共用锁定。
+- `handler/task_trigger_hardening_test.go`：禁用任务 403、禁用 / 删除应用 401、垃圾票不限流、被拒的点击不延长冷却（用 `SetTaskTriggerClockForTest` 拨表，不真睡）。
+- `handler/wecom_callback_replay_test.go`：重放只执行一次、换 nonce 同 MsgId 只执行一次、±310 秒 401。用例的 timestamp 必须取当前时间、nonce / MsgId 每次递增，否则会撞去重表。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+// middleware.RateLimiter 是滑动窗口：被拒的请求也会刷新 lastSeen，持续刷就永远不放行
+if !h.triggerByIP.Allow(middleware.ResolveClientIP(c)) { /* 429 */ }
+subject, err := trigticket.Verify(...)
+```
+#### Correct
+```go
+subject, err := trigticket.Verify(...) // 先验签，垃圾票零成本
+// ……应用 / 开关 / 任务状态校验……
+if !h.acceptTaskTrigger(uint(taskID)) { /* 429，只有受理才记时间 */ }
+```
+
+
+## 场景：「需要关注」已读（v4.0.3，#186）
+
+### 1. Scope / Trigger
+- 新表 `attention_reads` + 新接口 `POST /system/attention/read` + `GET /system/attention` 响应加字段，网页 store 与演示站跟着改；APP（Dumb-Panel-APP）也调 GET，属于跨仓库兼容。
+
+### 2. Signatures
+- `model.AttentionRead{ID, UserID, Key, Version, CreatedAt, UpdatedAt}`，表 `attention_reads`，`(user_id, key)` 联合唯一（`idx_attention_reads_user_key`）。新表靠 AutoMigrate 建（`appboot.allModels` 与 `testutil` 各登记一次），不补列。删用户时在同一事务里删他的记录（`handler/user.go`）。
+- `GET /api/v1/system/attention`（viewer+，只认登录用户令牌）→ `{"items":[{key,type,level,title,detail,target,at,read}]}`，无 data 包装。
+- `POST /api/v1/system/attention/read`（viewer+，不挂 OpenAPIAccess）请求 `{"items":[{"key":"task_failing:12","at":"<客户端看到的 at>","level":"err"}]}` → `{"marked": n}`。
+- 收集条目只有一份实现：`handler.collectAttentionItems(level)`，GET 与 POST 共用。
+
+### 3. Contracts
+- **版本**：普通条目 `version = atTime.UTC().Format(RFC3339)`；`disk_high` 的 at 每次都是 now，版本用 `level`。客户端回传的 at 先 `time.Parse(RFC3339)` 再转 UTC 比较（改时区不会让已读失效）。key 与版本都对得上才算已读；问题再次发生（at 变了 / warn 升 err）自动回到未读。
+- **POST 只记客户端看到的版本**：当前清单里同 key 条目的版本 == 回传条目推出的版本才 upsert，否则跳过（保持未读）。按「点击那一刻服务端的版本」记，会把两次轮询之间新发生、用户没见过的失败静默标为已读。
+- **截断**：按原排序（level → 时间倒序 → key）挑**前 20 条未读 + 前 20 条已读**，保持原顺序合并下发（最多 40 条）。不能「未读排前再截 20」：已读的 err 会被 20 条未读 warn 挤掉，APP 取第一条 task_failing 做的「最常失败」卡会整张消失。
+- **服务端不过滤已读**：APP 不认 `read`，过滤会让网页点了已读、APP 的统计卡跟着消失。只有网页按 `read` 过滤。
+- **过期清理在 GET 里**：内存比出「key 已不在当前清单」的记录，有才发一条 `DELETE ... WHERE id IN ?`，没有就不写库。只在 POST 里清，`disk_high`（版本是 level）降下去再涨回来会一直已读。
+- **网页口径**（`stores/attention.ts`）：`allItems` = 服务端原样（未来 24 小时红点用）；`activeItems` = 经「已处理」压制 + 合并 update_available、不滤已读（仪表板健康分、「N 个连续失败」用，已读只是不再提醒，不改变健康状况）；`items` / `count` = `activeItems` 再滤掉已读（铃铛角标、铃铛列表、仪表板卡片）。「查看」「日志」「去更新」这类只是跳转的操作跳转前标已读；`update_available` 是前端合并的，只进内存 handled。
+
+### 4. Validation & Error Matrix
+- `items` 为空 / 缺省 → 400「请指定要标记已读的条目」
+- 请求体不是 JSON → 400
+- 应用令牌 → 403（RequireRole 挡掉）
+- 回传的 key 不在当前清单 / at 对不上 / at 解析失败 → 跳过，`marked` 不计
+- 查不到当前用户 → POST 404；GET 全部按未读下发
+
+### 5. Good/Base/Bad Cases
+- Good：3 条依赖失败，回传 3 条 → marked 3，GET 全部 read=true；依赖再失败一次（updated_at 变）→ 那条回到 false。
+- Base：老面板不下发 `read` → 网页按未读处理；老 APP 忽略 `read`、多出来的已读条目不影响它取第一条 task_failing。
+- Bad：点「全部已读」前一刻刚发生的新失败（客户端还没轮询到）→ 回传的是旧 at，服务端跳过，它保持未读。
+
+### 6. Tests Required
+- `server/handler/system_attention_read_test.go`：回传标记后 read=true、at 变回 false；旧 at / 乱码 at 不写入；换时区写法的同一时刻能对上；两用户互不影响；disk_high warn 已读→升 err 未读、降下去再涨回来未读；21 条未读 warn + 1 条已读 err 时 err 仍在原位；GET 清理过期记录；空请求 400、应用令牌 403。
+- 测试里手写 `task_logs` 时用显式大 ID（见 `createAttentionLog`）：`service.TaskLogAttentionDetail` 按日志 ID 做进程级缓存，每个用例的库都从 ID 1 自增，混跑会读到别的用例缓存的 detail。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+sort.SliceStable(items, func(i, j int) bool { if items[i].Read != items[j].Read { return !items[i].Read } /* ... */ })
+items = items[:attentionMaxItems] // 已读的 err 被未读 warn 挤出去
+```
+#### Correct
+```go
+sort.SliceStable(items, originalLess) // level → 时间倒序 → key
+for _, it := range items { // 按原顺序各留前 20 条
+    if it.Read && readKept < attentionMaxItems { kept = append(kept, it); readKept++ }
+    if !it.Read && unreadKept < attentionMaxItems { kept = append(kept, it); unreadKept++ }
+}
+```
+## 场景：自动安装的进程环境、conc / desi 越界跳过与实时日志、二进制上传更新包（v4.0.5，#189 #190）
+
+### 1. Scope / Trigger
+- 自动安装依赖（`service/dependency_auto_install.go` 的 `InstallAutoDependency`）报「安装失败: 未知错误」，依赖管理里手动安装正常。
+- conc / desi 序号越界整批失败、conc 运行中没有实时日志（#190）。
+- 二进制部署新增 `POST /api/v1/system/update/upload`（#189）。
+
+### 2. Signatures
+- `InstallAutoDependency(candidate *AutoInstallCandidate, envVars map[string]string) AutoInstallResult`：envVars **只读**（Python 版本、go 的 9 个 `GO*` 键），不整份进安装进程。
+- `resolveTaskAccountSelections(envVars, envName, accountSpec) (selections []taskAccountSelection, skipped []string, err error)`；`taskAccountModeNotice(plan, total, selections, skipped)`。
+- `POST /system/update/upload`（`RequireAdmin`，multipart）：`file`、`password`、`totp_code`。成功回 `{message, data: <panelUpdater 快照>}`，之后与在线更新同一套 `GET /system/update-status`。
+- `downloadBinaryUpdateAsset` 停滞检测：包级变量 `binaryUpdateDownloadStallTimeout`（60s，测试可改短），总超时仍 20 分钟。
+
+### 3. Contracts
+- 自动安装进程环境与手动安装同口径：pip `append(PipInstallEnv(AppendProxyEnv(os.Environ()), CurrentPipMirror()), "TMPDIR=/tmp")`；npm 用 `NewNpmInstallCommand` 自带的 Env（不再覆盖）；go `AppendProxyEnv(os.Environ())` + envVars 里非空的 `GOPROXY GOPRIVATE GONOSUMDB GONOPROXY GOSUMDB GOFLAGS GOPATH GOMODCACHE GOINSECURE`。
+- 安装失败且**没有任何输出**：`Error` = 「安装命令未能运行：<err>」（没跑起来，如 E2BIG）或「安装命令没有任何输出就退出了：exit status N」。「未知错误」只剩 Error 为空这一种兜底。
+- 序号口径不变：只数已启用变量、按环境变量页顺序（与青龙一致）。超出总数的序号进 `skipped`，并在 `[按账号并发]` / `[指定账号]` 那一行末尾写「第 6 个超出范围已跳过（禁用或删除的账号不计入序号）」，不新增前缀；跳过的超过 20 个写成区间 `6-99999`，不按区间长度循环。
+- conc 与其它模式一样建 TinyLog、设 `req.LogID`（`SuppressLiveOutput` 字段已删除）；执行记录落库有完整内容。
+- 上传更新：先收完文件（边写边算 SHA-256，`http.MaxBytesReader` 300 MiB + 1 MiB），再依次：身份（`verifySecuritySwitchIdentity`，与安全开关共用失败锁定）→ 部署形态（Watchtower / 容器 / Magisk 拒绝）→ `fetchLatestPanelRelease` → `buildPanelUpdatePlanForRelease` 必须是 binary → 哈希 == 本机平台资产 digest → `panelUpdater.begin` → 审计 → 后台 `executeUploadedBinaryPanelUpdate`（从解压开始，复用 `applyBinaryPanelUpdateArchive`）。落盘名取 `plan.AssetName`，不用上传时的文件名。
+
+### 4. Validation & Error Matrix
+| 条件 | 结果 |
+|---|---|
+| 序号写法错误（非数字、0、`1-3-5`） | 「无效的账号序号: x」，整批不跑 |
+| 序号全部超出（总数 5 写 `7-9`、`6-max`） | 「第 7、8、9 个账号不存在，当前只有 5 个已启用账号」 |
+| 部分超出（总数 5 写 `4-6`） | 跑 4、5，说明行写跳过 6 |
+| 上传：密码空 / 错 / 2FA 错 / 锁定 | 400 `password_required` / `invalid_password` / `invalid_totp`、429 `too_many_attempts` |
+| 上传：Docker / Magisk / 非 binary 方案 | 400，写明各自的更新方式 |
+| 上传：取不到 Release | 400，提示可在「系统设置 → 网络」填 GitHub Token |
+| 上传：哈希不一致 | 400「上传的文件与最新版 vX 的 <资产名> 校验值不一致…」 |
+| 上传：超过上限 | 413 |
+| 已有更新在进行 | 409（网页上传前先查 update-status，running / restarting 时直接提示，不传文件） |
+| 在线下载 60 秒没有新数据 | 失败「下载更新包超过 60 秒没有收到数据，已中止」，提示加速源或上传 |
+所有被拒分支都删掉临时文件 `.panel-update-upload-*.part`。
+
+### 5. Good / Base / Bad Cases
+- Good：任务变量里有一条 200 KiB 的 Cookie，`PIL` 缺失 → 自动装 pillow 成功、重跑。
+- Base：总数 5、`conc CK 4-6` → 4、5 两个进程，实时日志看得到 `[CK#4]`、`[CK#5]`。
+- Bad：中间第 3 个账号禁用后，`1-5` 跑的是原来的 1、2、4、5、6（序号前移）——这是「只数已启用」口径的固有结果，用户选择保留。
+
+### 6. Tests Required
+- `service/dependency_auto_install_linux_test.go`（linux）：envVars 带 200 KiB 值，假 pip3 / 假 go 安装成功（旧代码 `Success:false, Error:""`）。
+- `service/dependency_auto_install_env_test.go`：安装进程环境不含任务专有键；带 GOPROXY；空输出时 Error 含 err 原文。
+- `service/script_runner_account_skip_test.go`：越界跳过、全部越界报错文案、`6-max`、超长区间不循环、conc 经 `OnTaskExecuting → RunTask` 建 TinyLog 且执行记录有各账号输出。
+- `handler/system_update_upload_test.go`：Docker 被拒且不请求 Release、密码错误、取不到 Release、哈希不一致删文件、一致时进入解压。
+- `handler/system_update_digest_test.go` `TestDownloadBinaryUpdateAssetAbortsWhenStalled`：写一点后卡住，很快返回停滞错误并删半截文件。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+cmd.Env = buildEnvSlice(envVars) // os.Environ() + 全部任务变量：变量一大 execve 直接 E2BIG，pip 一行输出都没有
+// ...
+return AutoInstallResult{Error: strings.TrimSpace(logText)} // 空输出 → 调用方落到「未知错误」
+```
+#### Correct
+```go
+cmd.Env = append(PipInstallEnv(AppendProxyEnv(os.Environ()), CurrentPipMirror()), "TMPDIR=/tmp") // 与手动安装同口径
+// 脚本自己的任务变量走 env.json（buildBootstrapProcessEnv 只放 PATH/HOME 等），所以脚本能跑、安装进程也要同样克制
+if errorText == "" { errorText = "安装命令未能运行：" + err.Error() }
+```
+
+## 场景：排队中的任务可停止（取消排队）、跳过休眠期间错过的定时（v4.0.6，#191）
+
+### 1. Scope / Trigger
+- 排队中的任务停不掉：单个停止只改库里的 status，请求还留在 `SchedulerV2.taskQueue`（channel）里，轮到时照样执行；批量停止直接跳过排队中的任务。
+- 笔记本休眠唤醒后一批任务集中补跑、集中失败：robfig/cron v3 的 `run()` 在定时器迟到时把所有 `Next <= now` 的条目各补跑一次。
+
+### 2. Signatures
+- `(*SchedulerV2).CancelQueued(taskID uint)`：作废该任务此刻已排上（含随机延迟中）的全部请求；调度器为 nil 安全返回。
+- `ExecutionRequest.queueSeq uint64`：首次 `Enqueue` 时从 `SchedulerV2.enqueueSeq`（atomic）领号，随机延迟重新入队**沿用原号**。
+- `isQueuedRequestCanceled(req)`：`req.queueSeq != 0 && req.queueSeq <= cancelCutoff[taskID]`。
+- `handler.stopTaskNow(task *model.Task) (message string, acted bool)`：单个停止与批量停止共用。
+- `isMissedCronFire(schedule cron.Schedule, firedAt time.Time) bool`；`missedCronFireTolerance = 60s`；`SkipReasonMissedSchedule`。
+- 系统配置 `skip_missed_schedules`（bool，tasks 组，默认 true，排在 `cleanup_leftover_processes` 之后）。
+
+### 3. Contracts
+- 作废不扫 channel：`CancelQueued` 记「此刻的发号值」为截止线（只增不减），worker 取到请求后、随机延迟判定前检查，作废就丢弃并 `continue`；`EnqueueDelayed` 到期重新入队前同样检查。丢弃时**不调** `releaseQueuedTaskStatus`（状态由停止接口结算，截止线之后可能已有新的合法排队）。
+- `stopTaskNow` 顺序：只在快照是排队中 / 运行中或库里有 PID 时才 `CancelQueued`，且必须在 `executor.StopTask` **之前**（反过来，「停执行器后、作废前」被取走的重复请求会照样开跑）。快照空闲时不作废：并发的 RunNow / cron 回调是先入队、后写排队中，作废掉会让任务卡在排队中。
+- 排队中、执行器未认领、无 PID → 取消排队：`UPDATE ... WHERE status = 排队中` 写回 `ResolveTaskInactiveStatus`（带待禁用标记的落回禁用），**不改 `last_run_status`、不写 task_log**，message「已取消排队」。运行中照旧记已终止，message「任务已停止」。
+- 补跑判定无状态，放在 cron 回调最开头、读库之前：`schedule.Next(firedAt - 60s).After(firedAt)` 即「最近 60 秒窗口内没有计划时间点」= 迟到补跑。开关开时不入队、不改 status，只 `recordSkippedTrigger(SkipReasonMissedSchedule)`。只管任务自己的 cron 条目；定时停止、订阅拉取、定时备份不受影响。
+- Magisk 常驻 `noSuspend` wake_lock，服务器 / NAS 不休眠，正常部署不会触发跳过。
+
+### 4. Validation & Error Matrix
+| 条件 | 结果 |
+|---|---|
+| 停止排队中的任务 | 回空闲 / 禁用，上次结果不变，无日志，「已取消排队」 |
+| 停止运行中的任务 | 原流程，上次结果已终止，「任务已停止」；顺带作废后面排着的重复请求 |
+| 停止空闲任务 | 「任务未在运行」，什么都不改，也不作废请求 |
+| 批量 stop | 排队中 + 运行中都处理并计数，空闲 / 禁用跳过 |
+| 定时准点（晚几百毫秒到 60 秒内） | 照常入队 |
+| 每天 03:00 的任务 08:00 才触发、开关开 | 跳过并记原因 |
+| 同上、开关关 | 补跑一次（旧行为） |
+| 每秒 / 每分钟级任务 | 窗口里总有计划点，永不跳过 |
+
+### 5. Good / Base / Bad Cases
+- Good：挂起面板进程越过计划时间 75 秒后恢复（Windows `NtSuspendProcess` 实测），开关开 → 无日志、记跳过原因；开关关 → 补跑 1 次。
+- Base：max_concurrent_tasks=1 时批量运行 4 个任务，单行停一个、批量停一个排队中的，二者都没有新日志，第 4 个照常执行。
+- Bad：停止接口只改库里的 status 而不作废队列请求——列表显示空闲，几秒后任务自己跑起来。
+
+### 6. Tests Required
+- `service/scheduler_v2_cancel_queued_test.go`：取消后 worker 不执行；取消之后再入队的照常执行；随机延迟中取消不再入队；`isMissedCronFire` 准点 / 迟到 / 秒级 / 每 5 分钟；开关关时回调照常入队。
+- `handler/task_stop_queued_test.go`：停止排队中任务后 status 回空闲、last_run_status 不变、无 task_log、message「已取消排队」；批量停止覆盖排队中；禁用任务手动运行排队后取消落回禁用。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+// 只改库：channel 里的请求还在，worker 轮到时 OnTaskScheduled 又把它改成运行中
+database.DB.Model(&task).Updates(map[string]interface{}{"status": inactiveStatus, "last_run_status": model.RunAborted})
+```
+#### Correct
+```go
+if inFlight || hasRecordedPID {
+	scheduler.CancelQueued(taskID) // 先作废队列里的请求，再停执行器
+}
+// 排队中且执行器没认领：只把状态放回去，这次根本没执行，不碰 last_run_status
+database.DB.Model(&model.Task{}).Where("id = ? AND status = ?", taskID, model.TaskStatusQueued).
+	Update("status", service.ResolveTaskInactiveStatus(task))
+```
+
+## 场景：普通脚本参数不跳过随机延迟、Windows 备份恢复到非 Windows 主机的路径分隔符（v4.0.7，#193）
+
+### 1. Scope / Trigger
+- `task x.py --flag` / `task x.py foo` 这类未用 `--` 分隔的普通参数，曾在 `applyTaskCommandRemainder` 的 `default` 分支被标成 `SkipRandomDelay`，任务级与全局随机延迟都被静默清零（照搬自青龙 `run_else`，但与文档「参数原样传给钩子」冲突，也压过了面板独有的任务级 `random_delay_seconds`）。
+- Windows 上订阅建任务用 `"task " + filepath.Rel(...)`，命令是 `task repo\a.py`，`log_path` 也是 `\`；备份包里的文件条目早已 `ToSlash`，但**数据库字段没转**，恢复到 Linux 后 `splitCommandTokens` 把 `\a` 原样保留，所有任务找不到脚本，订阅 `save_dir` 变成名字里带 `\` 的目录。
+
+### 2. Signatures
+- `applyTaskCommandRemainder` 的 `default` 分支：只 `plan.ScriptArgs = append(remainder, ...)`、`plan.Mode = commandModeNormal`，**不设** `SkipRandomDelay`。
+- `(*TaskExecutor).ResolveExecutionDelay`：自动触发且被 now / conc / desi 跳过、而本来会有延迟时，记 `task %d: random delay skipped (mode=%s)`。
+- `var restoreHostIsWindows = runtime.GOOS == "windows"`（包级变量，测试可覆盖）。
+- `convertWindowsTaskCommandPath(command string) string`（`backup_runtime.go`）。
+
+### 3. Contracts
+- 立即执行（跳过随机延迟）只有三种执行模式：`now`、`conc`、`desi`（含 `desi` 前缀命令）。`task x.py -- now` 把字面量 `now` 交给脚本，延迟照常。
+- 「跳过延迟」日志只在 `task_executor.go` 的 `ResolveExecutionDelay` 记：手动执行在前面已返回；`scheduler.go:258` 属于 v1 调度器，`InitScheduler` 无调用方，是死代码，不要在那里再加。判断「本来会有延迟」= 复制一份 plan、把 `SkipRandomDelay` 置 false 再算一次 `resolveTaskRandomDelaySeconds`。
+- 路径转换只在**非 Windows 主机**恢复时做（Windows 上 `\` 与 `/` 都能用，原样保留）；三种恢复入口（tar 包、青龙、老 JSON）都经 `restoreBackupManifest`，转换放在 `restoreTasks` / `restoreSubscriptions` / `restoreTaskLogs` 落库前。
+- 任务命令只转「脚本路径」那一段：
+  - 只处理 `task` / `desi` 开头（跳过 `-m <超时>`、`-l`）与解释器直连命令；解释器后紧跟 `-` 选项（`python3 -m`、`bash -c`）、`ql`、依赖命令等原样不动。
+  - 路径段 = 起始词到第一个以受支持扩展名结尾的词；独立的 `--` 之后全是参数；起始词之后出现以 `-` 开头的词 = 这是依赖命令 / 解释器的参数而非路径，整条原样返回。
+  - 词法状态机与 `splitCommandTokens` 逐分支一致：只转 tokenizer 原样保留的反斜杠（后面不是空格、`'`、`"`、`\`）；单引号内的反斜杠是字面量，也转；引号未闭合原样返回；按字节位置在原串上就地替换，引号与空白不变。
+- `tasks.log_path`、`task_logs.log_path` 是面板生成的相对路径，`\` 全换成 `/`。
+- 订阅：`save_dir`、`sub_path`、非单文件订阅的 `alias` 换成 `/`（`validateSubscriptionRelativeDir` 本来就视二者等价）；单文件订阅的 `alias`（文件名）、`whitelist` / `blacklist` / `depend_on`（正则 / 模式，`\` 有含义）**不动**。
+- 有转换才 `log.Printf`：任务一行（命令条数 + 日志路径条数）、订阅一行。
+
+### 4. Validation & Error Matrix
+| 输入（非 Windows 主机恢复） | 结果 |
+|---|---|
+| `task aaa\aaa_checkin.py` | `task aaa/aaa_checkin.py` |
+| `task -m 5m repo\sub\x.js now` | `task -m 5m repo/sub/x.js now` |
+| `task repo\my\ script.py` | `task repo/my\ script.py`（转义空格不动） |
+| `task "repo\my script.py" foo` | `task "repo/my script.py" foo` |
+| `task repo\a.py --pattern \d+` / `task repo\a.py -- --dir a\b` | 只转路径，参数不动 |
+| `task dailycheckin --match foo\.py` | 原样（依赖命令参数） |
+| `python3 -m mod`、`bash -c "..."`、`ql repo ...`、无反斜杠 | 原样 |
+| 同上全部，Windows 主机 | 一律原样 |
+
+| 命令（cron / startup 触发，任务级延迟 600） | 延迟 |
+|---|---|
+| `task x.py`、`task x.py --flag`、`task x.py foo bar`、`task x.py -- now` | 生效（0~600 秒） |
+| `task x.py now`、`conc ENV`、`desi ENV`、`desi x.py ENV` | 跳过，面板日志记一行 |
+| 手动执行任意命令 | 跳过，不记 |
+
+### 5. Good / Base / Bad Cases
+- Good：Windows 导出的完整备份恢复到 Docker，订阅任务命令全部变成 `/`，下一次订阅同步按命令精确匹配到这些任务，不重复建、不误删。
+- Base：Linux → Linux 恢复，命令里没有反斜杠，零改动、零日志。
+- Bad：在运行时（`findTaskScriptTarget`）兜底把 `\` 换 `/`——命令能跑了，但订阅同步按命令匹配仍对不上，会重复建任务，开了自动删除还会删掉恢复出来的那批。
+
+### 6. Tests Required
+- `service/script_runner_task_command_test.go`：`TestParseTaskCommandPlainArgsKeepRandomDelay`（普通参数 / `--` 不跳过；now/conc/desi 跳过）；依赖命令表 `task dailycheckin --flag foo` 不跳过。
+- `service/task_random_delay_test.go`：任务级 600 + 普通参数仍返回 600；`TestTaskExecutorLogsSkippedRandomDelay` 自动触发跳过记且只记一行，手动执行与显式 0 不记。
+- `service/backup_restore_windows_paths_test.go`：`TestConvertWindowsTaskCommandPath` 表驱动（上表全部例子，主机变量两种取值）；`TestRestoreBackupManifestConvertsWindowsPaths` 真实走恢复流程逐字段断言。
+
+### 7. Wrong vs Correct
+#### Wrong
+```go
+default:
+	plan.ScriptArgs = append(remainder, plan.ScriptArgs...)
+	plan.SkipRandomDelay = true // 任意普通参数都变成「立即执行」，任务级延迟也压不过
+```
+#### Correct
+```go
+default:
+	// 普通参数只转交给脚本；立即执行只认 now / conc / desi
+	plan.ScriptArgs = append(remainder, plan.ScriptArgs...)
+	plan.Mode = commandModeNormal
+```

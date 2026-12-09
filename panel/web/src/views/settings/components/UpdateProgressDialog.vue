@@ -483,7 +483,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <div class="update-progress-steps">
+      <div class="update-progress-steps" :class="{ 'is-single': steps.length === 1 }">
         <div
           v-for="(step, index) in steps"
           :key="step.key"
@@ -529,24 +529,26 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 .update-progress-shell {
-  --dd-update-accent: #0f766e;
-  --dd-update-accent-soft: rgba(15, 118, 110, 0.16);
-  --dd-update-accent-strong: rgba(15, 118, 110, 0.28);
+  // 进度主色跟随主题：进行中 = 主色，失败 = 错误色，切换中 = 信息色。
+  // -ink 是当文字用的墨色；soft / strong 由 --dd-update-accent 派生（在同一元素上计算，
+  // 下面两个状态类只改 accent / accent-ink，soft / strong 会自动跟着变）。
+  --dd-update-accent: var(--dd-accent);
+  --dd-update-accent-ink: var(--dd-accent-ink);
+  --dd-update-accent-soft: color-mix(in srgb, var(--dd-update-accent) 16%, transparent);
+  --dd-update-accent-strong: color-mix(in srgb, var(--dd-update-accent) 28%, transparent);
   display: flex;
   flex-direction: column;
   gap: 22px;
   padding: 6px 2px 2px;
 
   &.is-danger {
-    --dd-update-accent: #dc2626;
-    --dd-update-accent-soft: rgba(220, 38, 38, 0.14);
-    --dd-update-accent-strong: rgba(220, 38, 38, 0.24);
+    --dd-update-accent: var(--dd-err);
+    --dd-update-accent-ink: var(--dd-err-ink);
   }
 
   &.is-switching {
-    --dd-update-accent: #2563eb;
-    --dd-update-accent-soft: rgba(37, 99, 235, 0.16);
-    --dd-update-accent-strong: rgba(37, 99, 235, 0.28);
+    --dd-update-accent: var(--dd-info);
+    --dd-update-accent-ink: var(--dd-info-ink);
   }
 }
 
@@ -575,8 +577,17 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   border-radius: 50%;
+  // 副光弧走主题混色，避免在亮色主题上出现硬编码纯白糊成一片
   background:
-    conic-gradient(from 210deg, transparent 0deg, transparent 48deg, var(--dd-update-accent) 128deg, transparent 196deg, rgba(255, 255, 255, 0.82) 322deg, transparent 360deg);
+    conic-gradient(
+      from 210deg,
+      transparent 0deg,
+      transparent 48deg,
+      var(--dd-update-accent) 128deg,
+      transparent 196deg,
+      color-mix(in srgb, var(--dd-update-accent) 42%, transparent) 322deg,
+      transparent 360deg
+    );
   animation: update-spin 5.2s linear infinite;
 }
 
@@ -617,7 +628,7 @@ onBeforeUnmount(() => {
   strong {
     font-size: 30px;
     line-height: 1;
-    color: var(--dd-update-accent);
+    color: var(--dd-update-accent-ink);
   }
 
   span {
@@ -637,6 +648,9 @@ onBeforeUnmount(() => {
 
   h3 {
     margin: 8px 0 10px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     font-size: 24px;
     line-height: 1.2;
     color: var(--el-text-color-primary);
@@ -658,7 +672,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.08em;
-  color: var(--dd-update-accent);
+  color: var(--dd-update-accent-ink);
   background: var(--dd-update-accent-soft);
 }
 
@@ -696,7 +710,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   // 进度条轨道是天然胶囊 → pill 档
   border-radius: var(--dd-radius-pill);
-  background: rgba(148, 163, 184, 0.16);
+  background: var(--dd-surface-3);
 }
 
 .update-progress-bar__fill {
@@ -704,14 +718,15 @@ onBeforeUnmount(() => {
   height: 100%;
   // 进度条填充跟随轨道 → pill 档
   border-radius: var(--dd-radius-pill);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--dd-update-accent) 82%, white), var(--dd-update-accent));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--dd-update-accent) 82%, var(--dd-surface-solid)), var(--dd-update-accent));
   transition: width 0.45s ease;
 
   &::after {
     content: '';
     position: absolute;
     inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+    // 流光高光走主题正文色混色，适配明暗双态而不写死纯白
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--dd-text) 28%, transparent), transparent);
     transform: translateX(-100%);
     animation: update-shimmer 1.8s ease-in-out infinite;
   }
@@ -734,7 +749,7 @@ onBeforeUnmount(() => {
   strong {
     flex-shrink: 0;
     font-size: 15px;
-    color: var(--dd-update-accent);
+    color: var(--dd-update-accent-ink);
   }
 }
 
@@ -748,8 +763,9 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   min-height: 34px;
-  padding: 0 14px;
+  padding: 6px 14px;
   // 更新目标标签（不是状态灯）→ control 档
   border-radius: var(--dd-radius-control);
   font-size: 12px;
@@ -757,17 +773,25 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-primary);
   background: var(--el-fill-color-lighter);
   border: 1px solid var(--el-border-color-lighter);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 
   .el-icon {
+    flex-shrink: 0;
     color: var(--dd-update-accent);
     font-size: 13px;
   }
 }
 
+// 步进卡按实际步骤数自适应：单步全宽，多步自动 2~3 列排布，不再 5 列压成 82px
 .update-progress-steps {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 12px;
+
+  &.is-single {
+    grid-template-columns: 1fr;
+  }
 }
 
 .update-step {
@@ -790,13 +814,13 @@ onBeforeUnmount(() => {
   }
 
   &.is-done {
-    border-color: color-mix(in srgb, var(--dd-update-accent) 36%, white);
+    border-color: color-mix(in srgb, var(--dd-update-accent) 36%, var(--dd-surface-solid));
     background: color-mix(in srgb, var(--dd-update-accent) 8%, var(--el-bg-color));
   }
 
   &.is-failed {
-    border-color: rgba(220, 38, 38, 0.3);
-    background: rgba(254, 242, 242, 0.88);
+    border-color: color-mix(in srgb, var(--dd-err) 30%, transparent);
+    background: color-mix(in srgb, var(--dd-err) 8%, var(--el-bg-color));
   }
 }
 
@@ -817,13 +841,13 @@ onBeforeUnmount(() => {
 
 .update-step.is-active .update-step__badge,
 .update-step.is-done .update-step__badge {
-  color: var(--dd-update-accent);
+  color: var(--dd-update-accent-ink);
   border-color: var(--dd-update-accent);
 }
 
 .update-step.is-failed .update-step__badge {
-  color: #dc2626;
-  border-color: rgba(220, 38, 38, 0.18);
+  color: var(--dd-err-ink);
+  border-color: color-mix(in srgb, var(--dd-err) 30%, transparent);
 }
 
 .update-step__content {
@@ -850,9 +874,10 @@ onBeforeUnmount(() => {
   padding: 16px 18px;
   // 错误提示是弹窗内的独立区块 → surface 档
   border-radius: var(--dd-radius-surface);
-  background: rgba(254, 242, 242, 0.92);
-  border: 1px solid rgba(220, 38, 38, 0.18);
-  color: #b42318;
+  // 错误框：错误色浅底 + 墨色标题，正文比标题更靠近正文色（明暗两档都成立，不再需要暗色补丁）
+  background: color-mix(in srgb, var(--dd-err) 8%, var(--el-bg-color));
+  border: 1px solid color-mix(in srgb, var(--dd-err) 24%, transparent);
+  color: var(--dd-err-ink);
 
   strong {
     display: block;
@@ -863,7 +888,7 @@ onBeforeUnmount(() => {
   p {
     margin: 0;
     line-height: 1.7;
-    color: #7f1d1d;
+    color: color-mix(in srgb, var(--dd-err) 30%, var(--dd-text));
     // 后端的更新失败诊断是分行文案（判定结论 / 根因 / 逐条自查命令 / 原始错误），
     // 不保留换行的话 \n 会被 HTML 折叠成空格，编号步骤全挤成一行没法照着做。
     // 与下面的 word-break 不冲突：pre-wrap 管「保留换行 + 允许软换行」，
@@ -922,38 +947,6 @@ onBeforeUnmount(() => {
 
   .update-progress-steps {
     grid-template-columns: 1fr;
-  }
-}
-
-:global(html.dark) {
-  .update-progress-hero {
-    background: var(--el-bg-color-overlay);
-    border-color: var(--el-border-color-darker);
-  }
-
-  .update-progress-core,
-  .update-progress-bar,
-  .update-target-chip,
-  .update-step,
-  .update-progress-meta span {
-    background: color-mix(in srgb, var(--el-bg-color-overlay) 92%, black);
-    border-color: var(--el-border-color-darker);
-    box-shadow: none;
-  }
-
-  .update-step.is-done {
-    background: color-mix(in srgb, var(--el-color-primary) 12%, var(--el-bg-color-overlay));
-  }
-
-  .update-step.is-failed,
-  .update-progress-error {
-    background: color-mix(in srgb, #7f1d1d 35%, var(--el-bg-color-overlay));
-    border-color: rgba(220, 38, 38, 0.3);
-    color: #fecaca;
-  }
-
-  .update-progress-error p {
-    color: #fecaca;
   }
 }
 </style>

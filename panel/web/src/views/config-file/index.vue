@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Check, CopyDocument, Document, Refresh, Setting, Switch } from '@element-plus/icons-vue'
 import { configScriptApi } from '@/api/system'
@@ -142,6 +142,10 @@ function selectEditorEngine(next: EditorEngine) {
 // 所以「切走时在脚本页改了偏好」其实已经同步过了；这里仍然同步补读一次，
 // 兜的是「事件没派发」那条路径 —— 比如另一个标签页改的偏好、或者存储被外部清掉。
 onActivated(() => {
+  // Ctrl+S / ⌘S 保存（v4.0.6，issue #191）：本页被 keep-alive 缓存，监听只在激活期间挂着，
+  // 失活 / 卸载时摘掉，否则切到别的页面按 Ctrl+S 也会保存配置文件。
+  // 首次进入同样会触发 onActivated；同一个函数重复 addEventListener 是空操作，不会挂两份。
+  window.addEventListener('keydown', handleSaveShortcut)
   prefs.value = readEditorPreferences()
   // 引擎偏好没有走服务端同步，全靠这一行两页共享。漏掉它的表现是
   // 「在脚本页切了引擎、切回本页菜单里还是旧的」——编辑器实例其实已经被
@@ -193,7 +197,12 @@ onMounted(() => {
   void ensureEditorPreferencesLoaded()
 })
 
+onDeactivated(() => {
+  window.removeEventListener('keydown', handleSaveShortcut)
+})
+
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleSaveShortcut)
   window.removeEventListener(EDITOR_PREFERENCES_CHANGE_EVENT, syncPreferences)
   window.removeEventListener(EDITOR_ENGINE_CHANGE_EVENT, syncEditorEngine)
   setUnsavedWork(UNSAVED_WORK_KEY, false)
@@ -231,6 +240,15 @@ async function saveConfigScript() {
   }
 }
 
+// Ctrl+S / ⌘S：一律拦下浏览器的「网页另存为」；只有有改动、且不在加载 / 保存中时才真的保存，
+// 与「保存」按钮的可点条件一致（按钮还多一个 loading 禁用，这里一并判）。
+function handleSaveShortcut(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return
+  e.preventDefault()
+  if (!hasChanged.value || loading.value || saving.value) return
+  void saveConfigScript()
+}
+
 async function copyConfigScript() {
   copying.value = true
   try {
@@ -259,7 +277,7 @@ async function copyConfigScript() {
     </div>
 
     <div class="config-layout">
-      <el-card class="editor-card" shadow="never" v-loading="loading">
+      <el-card class="editor-card dd-rise" style="--dd-i: 0" shadow="never" v-loading="loading">
         <template #header>
           <div class="editor-card__header">
             <div class="editor-card__intro">
@@ -450,7 +468,7 @@ async function copyConfigScript() {
       </el-card>
 
       <aside class="side-panel">
-        <el-card class="info-card" shadow="never">
+        <el-card class="info-card dd-spot dd-rise" style="--dd-i: 1" shadow="never">
           <template #header>
             <span>文件说明</span>
           </template>
@@ -470,7 +488,7 @@ async function copyConfigScript() {
           </div>
         </el-card>
 
-        <el-card class="tips-card" shadow="never">
+        <el-card class="tips-card dd-spot dd-rise" style="--dd-i: 2" shadow="never">
           <template #header>
             <span>写法提示</span>
           </template>
@@ -566,9 +584,10 @@ async function copyConfigScript() {
   flex-wrap: wrap;
 }
 
+// 卡片标题字号 / 字重读排版级令牌（素白等主题会覆盖），不按主题名分支
 .editor-card__title {
-  font-size: 16px;
-  font-weight: 700;
+  font-size: var(--dd-card-title-size);
+  font-weight: var(--dd-card-title-weight);
   color: var(--el-text-color-primary);
 }
 
@@ -658,7 +677,7 @@ async function copyConfigScript() {
     color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &.is-on {
-    color: var(--el-color-primary);
+    color: var(--dd-accent-ink);
     background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
   }
 }
@@ -683,7 +702,8 @@ async function copyConfigScript() {
 .tips-card {
   :deep(.el-card__header) {
     padding: 14px 16px;
-    font-weight: 700;
+    font-size: var(--dd-card-title-size);
+    font-weight: var(--dd-card-title-weight);
   }
 
   :deep(.el-card__body) {
@@ -798,10 +818,14 @@ code {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  // 单栏/移动端父级高度不确定，fill-height 拿不到可撑满的高度，
-  // 这里给回改造前的 560px 下限（选择器带 .editor-card，特异性高于组件内的默认规则）
-  .editor-card :deep(.code-editor-wrapper) {
-    min-height: 560px;
+  // 单栏/移动端父级高度不确定，fill-height 拿不到可撑满的高度；
+  // 显式给出确定高度（同时压过 .code-editor-wrapper--fill 的 height: 100%），
+  // 让 CodeMirror 与 Monaco 一致保持内部滚动、搜索面板不随整页滚出视野。
+  .editor-card :deep(.code-editor-wrapper),
+  .editor-card :deep(.code-editor-wrapper.code-editor-wrapper--fill) {
+    flex: none;
+    height: clamp(480px, 65dvh, 680px);
+    min-height: 480px;
   }
 }
 
@@ -860,30 +884,6 @@ code {
 // backwards 只在 delay 期间铺 from 帧，动画结束后回到自然样式（opacity 1、无 transform），
 // 末态与 to 帧完全一致，视觉上没有区别。
 // 只动 opacity + translateY、不碰 height：容器高度全程稳定，编辑器的首次布局不受影响。
-@keyframes dd-configfile-rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(12px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.editor-card,
-.info-card,
-.tips-card {
-  animation: dd-configfile-rise-in var(--dd-motion-page)
-    var(--dd-ease-decelerate) backwards;
-}
-
-// 轻微错落：编辑器卡先入，右侧说明卡依次略晚
-.info-card {
-  animation-delay: 30ms;
-}
-
-.tips-card {
-  animation-delay: 60ms;
-}
+// v4.0 起改用全局 .dd-rise（同样是 backwards 填充，满足上面的约束）：模板里三张卡挂类，
+// 内联 --dd-i 控制错落（编辑器卡 0、说明卡 1、提示卡 2）。
 </style>

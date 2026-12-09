@@ -712,7 +712,7 @@ watch(
                 </el-dropdown-item>
                 <el-dropdown-item divided @click="onDelete">
                   <el-icon><Delete /></el-icon>
-                  <span style="color: var(--el-color-danger)">删除</span>
+                  <span style="color: var(--dd-err-ink)">删除</span>
                 </el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -858,9 +858,9 @@ watch(
   min-height: 0;
   display: flex;
   flex-direction: column;
-  /* 卡片表面用令牌，明暗自动适配（卡片边框由 index.vue 负责） */
+  /* 卡片表面用令牌，明暗自动适配（卡片边框与 backwards 入场动画由 index.vue 统一负责，
+     这里绝不叠加 both 动画，以免残留 transform 让 Monaco 浮层错位裁切） */
   background: var(--el-bg-color);
-  animation: dd-editor-shell-in 360ms var(--dd-ease-emphasized) both;
   font-family: var(--dd-font-ui);
   overflow: hidden;
 }
@@ -898,8 +898,8 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #fff;
-  background: var(--el-color-primary);
+  color: var(--dd-on-accent);
+  background: var(--dd-accent);
 }
 
 .empty-title {
@@ -976,7 +976,7 @@ watch(
     border-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
-    color: var(--el-color-primary);
+    color: var(--dd-accent-ink);
     border-color: color-mix(
       in srgb,
       var(--el-color-primary) 40%,
@@ -1000,8 +1000,8 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--el-color-primary);
-  background: rgba(64, 158, 255, 0.1);
+  color: var(--dd-accent);
+  background: color-mix(in srgb, var(--dd-accent) 10%, transparent);
   flex-shrink: 0;
 }
 
@@ -1055,7 +1055,9 @@ watch(
 
 .file-pill {
   display: inline-flex;
-  transition: background-color 0.16s ease, color 0.16s ease;
+  transition:
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    color var(--dd-motion-fast) var(--dd-ease-standard);
   align-items: center;
   height: 20px;
   padding: 0 8px;
@@ -1071,8 +1073,8 @@ watch(
 }
 
 .file-pill--lang {
-  background: rgba(64, 158, 255, 0.1);
-  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--dd-accent) 10%, transparent);
+  color: var(--dd-accent-ink);
 }
 
 .file-pill--muted {
@@ -1081,8 +1083,8 @@ watch(
 }
 
 .file-pill--binary {
-  background: rgba(230, 162, 60, 0.12);
-  color: #e6a23c;
+  background: color-mix(in srgb, var(--dd-warn) 12%, transparent);
+  color: var(--dd-warn-ink);
 }
 
 .unsaved-pulse {
@@ -1094,8 +1096,8 @@ watch(
   // 「未保存」是状态 chip，天然胶囊 → pill 档（与 .dd-status-chip 同档）
   border-radius: var(--dd-radius-pill);
   font-size: 11px;
-  color: #e6a23c;
-  background: rgba(230, 162, 60, 0.1);
+  color: var(--dd-warn-ink);
+  background: color-mix(in srgb, var(--dd-warn) 10%, transparent);
 
   /* 未保存标记：呼吸点 + 明暗渐变（不做缩放形变） */
   .unsaved-dot {
@@ -1105,7 +1107,7 @@ watch(
     // 方化后和旁边的文字糊成一小块色斑，认不出是状态指示。
     // 两种 shape 模式下都固定圆形，不吃 --dd-radius-* 刻度（同 global.scss 的 .pulse-dot）。
     border-radius: 50%;
-    background: #e6a23c;
+    background: var(--dd-warn);
     animation: unsaved-pulse 1.6s ease-in-out infinite;
   }
 
@@ -1125,7 +1127,7 @@ watch(
   }
 }
 
-// 页面自带的「减少动效」规则统一走这个包装（C8 动效偏好，本文件末尾编辑器入场那段也用它）：
+// 页面自带的「减少动效」规则统一走这个包装（C8 动效偏好）：
 // - 跟随系统：媒体查询里带 :root:not(.dd-motion-force)，个人设置选「始终开启」时不生效；
 // - 个人设置选「减少动效」：html.dd-motion-off 下不看系统同样生效。
 // 与 global.scss 末尾「减少动效」段同一口径；前缀包在 :where() 里，不给选择器额外加特异性。
@@ -1170,7 +1172,10 @@ watch(
   // 手机上 rounded 面板是 16px，配 .dd-icon-only-btn 的 32px 高正好是正圆
   border-radius: var(--dd-radius-button);
   font-weight: 500;
-  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease;
+  transition:
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard),
+    color var(--dd-motion-fast) var(--dd-ease-standard);
 }
 
 /* 1025~1280 这一档：还没进 compact（按钮仍带文字），但编辑器卡被 300px 目录树挤到只剩 ~450px。
@@ -1240,7 +1245,7 @@ watch(
     color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &.is-on {
-    color: var(--el-color-primary);
+    color: var(--dd-accent-ink);
     background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
   }
 }
@@ -1249,7 +1254,7 @@ watch(
   color: var(--el-text-color-regular);
 
   &:hover:not(.is-disabled) {
-    color: var(--el-color-danger);
+    color: var(--dd-err-ink);
     border-color: color-mix(
       in srgb,
       var(--el-color-danger) 40%,
@@ -1260,21 +1265,22 @@ watch(
 }
 
 .action-btn--run {
-  --el-button-bg-color: rgba(103, 194, 58, 0.12);
-  --el-button-border-color: rgba(103, 194, 58, 0.35);
-  --el-button-hover-bg-color: rgba(103, 194, 58, 0.2);
-  --el-button-hover-border-color: #67c23a;
-  --el-button-hover-text-color: #67c23a;
-  --el-button-text-color: #67c23a;
+  // 浅色成功底 + 墨色字（实色 --dd-ok 只给描边）
+  --el-button-bg-color: color-mix(in srgb, var(--dd-ok) 12%, transparent);
+  --el-button-border-color: color-mix(in srgb, var(--dd-ok) 35%, transparent);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--dd-ok) 20%, transparent);
+  --el-button-hover-border-color: var(--dd-ok);
+  --el-button-hover-text-color: var(--dd-ok-ink);
+  --el-button-text-color: var(--dd-ok-ink);
 }
 
 .action-btn--task {
-  --el-button-bg-color: rgba(37, 99, 235, 0.1);
-  --el-button-border-color: rgba(37, 99, 235, 0.28);
-  --el-button-hover-bg-color: rgba(37, 99, 235, 0.16);
-  --el-button-hover-border-color: rgba(37, 99, 235, 0.55);
-  --el-button-hover-text-color: #2563eb;
-  --el-button-text-color: #2563eb;
+  --el-button-bg-color: color-mix(in srgb, var(--dd-accent) 10%, transparent);
+  --el-button-border-color: color-mix(in srgb, var(--dd-accent) 28%, transparent);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--dd-accent) 16%, transparent);
+  --el-button-hover-border-color: color-mix(in srgb, var(--dd-accent) 55%, transparent);
+  --el-button-hover-text-color: var(--dd-accent-ink);
+  --el-button-text-color: var(--dd-accent-ink);
 
   &.is-disabled {
     opacity: 0.72;
@@ -1406,7 +1412,9 @@ watch(
 
 .status-item {
   letter-spacing: 0.4px;
-  transition: color 0.16s ease, opacity 0.16s ease;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    opacity var(--dd-motion-fast) var(--dd-ease-standard);
 }
 
 /* 「编辑中 / 只读」：唯一不参与裁切的读数，理由见模板里的注释。
@@ -1442,12 +1450,12 @@ watch(
 }
 
 .status-item--lang {
-  color: var(--el-color-primary);
+  color: var(--dd-accent-ink);
   font-weight: 600;
 }
 
 .status-item--accent {
-  color: #67c23a;
+  color: var(--dd-ok-ink);
   font-weight: 600;
 }
 
@@ -1514,24 +1522,4 @@ watch(
     padding: 28px 20px;
   }
 }
-
-
-@keyframes dd-editor-shell-in {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 12px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-// 走上面 dd-page-reduced-motion 的包装（C8 动效偏好）
-@include dd-page-reduced-motion {
-  .scripts-editor {
-    animation: none;
-  }
-}
-
 </style>

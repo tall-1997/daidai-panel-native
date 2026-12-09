@@ -12,6 +12,7 @@ import (
 
 const RedactedEnvSecretValue = "********"
 
+// SealEnvVarValue 无条件密封：调用方已经确定这条值必须密文落库（如 SSH 私钥类场景）。
 func SealEnvVarValue(ctx context.Context, env *model.EnvVar, value string) error {
 	if env == nil {
 		return nil
@@ -36,6 +37,22 @@ func SealEnvVarValue(ctx context.Context, env *model.EnvVar, value string) error
 	env.Value = ""
 	env.Secret = true
 	env.Sealed = string(payload)
+	return nil
+}
+
+// SealEnvVarForWrite 按「这条环境变量是否标记为 secret」决定落库形态：
+//   - secret：走 SealEnvVarValue 密文落库，库里不留明文；
+//   - 普通变量：明文直接写 value 列，同时清掉可能残留的 sealed 载荷与 secret 标记。
+//     普通环境变量本来就是脚本要读的值，网页/APP 也要能回显与编辑，不该被当成机密。
+func SealEnvVarForWrite(ctx context.Context, env *model.EnvVar, value string) error {
+	if env == nil {
+		return nil
+	}
+	if env.Secret {
+		return SealEnvVarValue(ctx, env, value)
+	}
+	env.Value = value
+	env.Sealed = ""
 	return nil
 }
 
@@ -83,7 +100,10 @@ func OpenEnvVarForResponse(env *model.EnvVar) map[string]interface{} {
 		return map[string]interface{}{}
 	}
 	clone := *env
-	if clone.Secret || strings.TrimSpace(clone.Sealed) != "" || clone.Value != "" {
+	// 只有「用户标记为 secret」的变量才遮蔽（与上游口径一致）：普通环境变量是脚本要读的明文，
+	// 一律遮蔽会让网页/APP 的变量编辑页看不到自己填的值，也让 /envs/:id、export-all 失去语义。
+	// 带 sealed 载荷的变量说明值是密封存的，同样遮蔽，避免密文或还原后的明文出现在响应里。
+	if clone.Secret || strings.TrimSpace(clone.Sealed) != "" {
 		clone.Value = RedactedEnvSecretValue
 	}
 	return clone.ToDict()

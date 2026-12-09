@@ -2,8 +2,10 @@ package service
 
 import (
 	"fmt"
+	"log"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"sort"
 
@@ -18,15 +20,49 @@ import (
 const (
 	MaxLoginAttempts = 5
 	LockDuration     = 15 * time.Minute
+
+	// 登录日志 / 失败计数里用户名、客户端名、UA 的长度上限（按字符数）。
+	// 这几项都来自免登录的 /auth/login 请求，原样落库就能被人用超长字段把表撑大。
+	// 真实用户名最长 32 位，客户端名与 UA 正常也远小于这个长度，截断不影响排查。
+	loginFieldMaxRunes     = 128
+	loginUserAgentMaxRunes = 512
+
+	// LoginLogRetentionDays：登录日志只留 90 天，周期清理里删更早的行。
+	LoginLogRetentionDays = 90
 )
 
+// truncateRunes 按字符截断，不会把多字节的中文切成半个乱码。
+func truncateRunes(value string, maxRunes int) string {
+	if utf8.RuneCountInString(value) <= maxRunes {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:maxRunes])
+}
+
+// loginAttemptUsername 是失败计数表里用户名的统一口径：写入和查询都要截成同一个值，
+// 否则超长用户名写进去是截断后的，查的时候用原值就对不上。
+// 先去首尾空白再截断，与 AuthService.Login 查用户时的口径一致：「admin」与「admin 」登的是同一个账号，
+// 计数也必须落在同一行，不然加个空格就绕开了锁定。handler 入口已经去过一次，这里再兜一次，
+// 让 GetLoginAttemptCount 等其它调用方不管传进来的是什么都对得上
+func loginAttemptUsername(username string) string {
+	return truncateRunes(strings.TrimSpace(username), loginFieldMaxRunes)
+}
+
 func RecordLoginLog(userID uint, username, ip, clientName, userAgent string, status int, message string) {
+	RecordLoginLogWithMethod(userID, username, ip, clientName, userAgent, status, message, "")
+}
+
+// RecordLoginLogWithMethod 同 RecordLoginLog，额外写「登录方式」列（设置页登录日志的「登录方式」）。
+// method 为空时不赋值，落库走列默认值「密码登录」，与 RecordLoginLog 原来的行为一致；通行密钥登录传「通行密钥」。
+func RecordLoginLogWithMethod(userID uint, username, ip, clientName, userAgent string, status int, message, method string) {
 	log := model.LoginLog{
 		UserID:     userID,
-		Username:   username,
+		Username:   truncateRunes(username, loginFieldMaxRunes),
 		IP:         ip,
-		ClientName: clientName,
-		UserAgent:  userAgent,
+		ClientName: truncateRunes(clientName, loginFieldMaxRunes),
+		UserAgent:  truncateRunes(userAgent, loginUserAgentMaxRunes),
+		Method:     method,
 		Status:     status,
 		Message:    message,
 	}
@@ -34,6 +70,7 @@ func RecordLoginLog(userID uint, username, ip, clientName, userAgent string, sta
 }
 
 func CheckLoginLock(ip, username string) (bool, time.Duration) {
+	username = loginAttemptUsername(username)
 	var attempt model.LoginAttempt
 	err := database.DB.Where("ip = ? AND username = ?", ip, username).
 		Take(&attempt).Error
@@ -53,6 +90,7 @@ func CheckLoginLock(ip, username string) (bool, time.Duration) {
 }
 
 func GetLoginAttemptCount(ip, username string) int {
+	username = loginAttemptUsername(username)
 	var attempt model.LoginAttempt
 	err := database.DB.Where("ip = ? AND username = ?", ip, username).
 		Take(&attempt).Error
@@ -63,6 +101,7 @@ func GetLoginAttemptCount(ip, username string) int {
 }
 
 func RecordFailedLogin(ip, username string) int {
+	username = loginAttemptUsername(username)
 	var attempt model.LoginAttempt
 	err := database.DB.Where("ip = ? AND username = ?", ip, username).
 		Take(&attempt).Error
@@ -93,11 +132,31 @@ func RecordFailedLogin(ip, username string) int {
 }
 
 func ClearLoginAttempts(ip, username string) {
+	username = loginAttemptUsername(username)
 	database.DB.Where("ip = ? AND username = ?", ip, username).Delete(&model.LoginAttempt{})
 }
 
-func CleanExpiredAttempts() {
-	database.DB.Where("expires_at < ?", time.Now()).Delete(&model.LoginAttempt{})
+// LoginAttemptRetention：失败计数行过期后再保留这么久才删。
+const LoginAttemptRetention = 7 * 24 * time.Hour
+
+// CleanExpiredAttempts 删掉过期超过 LoginAttemptRetention 的失败计数行（由周期清理调用）。
+// 不能锁一过期就删：锁定时长按 Count 递增（第几次被锁就锁几倍时长），
+// 行一删 Count 就归零，解锁后接着猜的人又从 15 分钟起步，渐进式加长锁定就失效了。
+func CleanExpiredAttempts() int64 {
+	if database.DB == nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-LoginAttemptRetention)
+	return database.DB.Where("expires_at < ?", cutoff).Delete(&model.LoginAttempt{}).RowsAffected
+}
+
+// CleanOldLoginLogs 删掉 LoginLogRetentionDays 天之前的登录日志（由周期清理调用）。
+func CleanOldLoginLogs() int64 {
+	if database.DB == nil {
+		return 0
+	}
+	cutoff := time.Now().AddDate(0, 0, -LoginLogRetentionDays)
+	return database.DB.Where("created_at < ?", cutoff).Delete(&model.LoginLog{}).RowsAffected
 }
 
 // CreateSessionWithRefresh 落一行登录会话。返回的 error 调用方必须处理：会话行落不下去就不能发 token，
@@ -347,15 +406,70 @@ func IsIPWhitelisted(ip string) bool {
 	return false
 }
 
+// 安全审计的 action 取值。英文标识落库、长期稳定（网页按它筛选并翻成中文，见 web 的 AuditLogsCard.vue），
+// 已经发出去的标识不要改名；新增操作就新增一个，并同步网页的中文映射与 apiData.ts 的取值说明。
+const (
+	AuditPasswordChange     = "password.change"
+	AuditUsernameChange     = "username.change"
+	AuditTwoFactorEnable    = "2fa.enable"
+	AuditTwoFactorDisable   = "2fa.disable"
+	AuditPasskeyAdd         = "passkey.add"
+	AuditPasskeyDelete      = "passkey.delete"
+	AuditUserCreate         = "user.create"
+	AuditUserUpdate         = "user.update"
+	AuditUserDelete         = "user.delete"
+	AuditUserPasswordReset  = "user.password_reset"
+	AuditBackupCreate       = "backup.create"
+	AuditBackupUpload       = "backup.upload"
+	AuditBackupDownload     = "backup.download"
+	AuditBackupRestore      = "backup.restore"
+	AuditBackupDelete       = "backup.delete"
+	AuditConsoleRun         = "console.run"
+	AuditConfigUpdate       = "config.update"
+	AuditConfigDelete       = "config.delete"
+	AuditConfigScriptUpdate = "config_script.update"
+	AuditOpenAppCreate      = "open_app.create"
+	AuditOpenAppDelete      = "open_app.delete"
+	AuditOpenAppResetSecret = "open_app.reset_secret"
+	AuditOpenAppScopeChange = "open_app.scope_change"
+	AuditIPWhitelistAdd     = "ip_whitelist.add"
+	AuditIPWhitelistRemove  = "ip_whitelist.remove"
+	AuditLoginLogsClear     = "login_logs.clear"
+	AuditSSHKeyCreate       = "ssh_key.create"
+	AuditSSHKeyDelete       = "ssh_key.delete"
+	AuditSystemUpdate       = "system.update"
+	AuditSystemRestart      = "system.restart"
+	AuditSystemStop         = "system.stop"
+	AuditProcessKill        = "process.kill"
+	// v4.0.4：MCP 三个开关与系统命令行开关（PUT /system/security-switches），每项变化记一条
+	AuditSecuritySwitchUpdate = "security_switch.update"
+)
+
+// 审计字段的长度上限（按字符数）。应用名、配置键列表这类内容长度不可控，超长就截断，宁可少记几个字也不能让写入失败。
+// detail 在 v4.0.4 从 512 放宽到 8192：系统命令行要在审计里记完整命令（2026-11-29 事故里只留了前 200 字，
+// 长命令后半截干了什么无从查起），命令本身上限 8192 字节（maxConsoleCommandBytes），按字符数不会超过它。
+// security_audits.detail 在 SQLite 里是 TEXT 语义，模型上的 size:512 不限制实际长度。
+const (
+	auditUsernameMaxRunes = 64
+	auditDetailMaxRunes   = 8192
+)
+
+// RecordSecurityAudit 写一条安全审计。调用方在敏感操作「成功之后」调用；
+// 写入失败只打日志、不返回错误——审计是旁路留痕，不能因为它把已经完成的主操作变成失败。
 func RecordSecurityAudit(userID *uint, username, action, detail, ip string) {
+	if database.DB == nil {
+		return
+	}
 	audit := model.SecurityAudit{
 		UserID:   userID,
-		Username: username,
+		Username: truncateRunes(username, auditUsernameMaxRunes),
 		Action:   action,
-		Detail:   detail,
+		Detail:   truncateRunes(detail, auditDetailMaxRunes),
 		IP:       ip,
 	}
-	database.DB.Create(&audit)
+	if err := database.DB.Create(&audit).Error; err != nil {
+		log.Printf("warn: 写安全审计失败（action=%s）: %v", action, err)
+	}
 }
 
 func GetLoginStats(days int) map[string]interface{} {

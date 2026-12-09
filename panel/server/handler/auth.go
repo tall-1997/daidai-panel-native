@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -73,8 +74,8 @@ func (h *AuthHandler) Init(c *gin.Context) {
 		switch err {
 		case service.ErrInvalidUsername:
 			response.BadRequest(c, "用户名需 1-32 位，支持中文、字母、数字和下划线")
-		case service.ErrPasswordTooShort:
-			response.BadRequest(c, "密码长度需 6-128 位")
+		case service.ErrWeakPassword:
+			response.BadRequest(c, validator.NewPasswordRuleMessage)
 		default:
 			response.BadRequest(c, err.Error())
 		}
@@ -113,9 +114,14 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	clientType := clientInfo.Type
 	clientName := service.SessionClientDisplayName(clientInfo)
 
-	locked, remaining := service.CheckLoginLock(ip, req.Username)
+	// 用户名在入口统一去掉首尾空白，后面的锁定判定、验证码判定、失败计数、登录日志、清计数和凭据校验全用这一个值。
+	// 以前锁定和计数用原始用户名、凭据校验才 TrimSpace：「admin」被锁后改填「admin 」就是另一行计数，
+	// 却仍能登进同一个账号，锁定形同虚设
+	username := validator.SanitizeString(req.Username)
+
+	locked, remaining := service.CheckLoginLock(ip, username)
 	if locked {
-		service.RecordLoginLog(0, req.Username, ip, clientName, ua, 1, "账号已锁定")
+		service.RecordLoginLog(0, username, ip, clientName, ua, 1, "账号已锁定")
 		remainSec := int(remaining.Seconds())
 		c.JSON(429, gin.H{
 			"error":             fmt.Sprintf("账号已锁定，请 %.0f 分钟后重试", remaining.Minutes()),
@@ -127,13 +133,13 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	if !service.IsIPWhitelisted(ip) {
-		service.RecordLoginLog(0, req.Username, ip, clientName, ua, 1, "IP 不在白名单")
+		service.RecordLoginLog(0, username, ip, clientName, ua, 1, "IP 不在白名单")
 		response.Forbidden(c, "当前 IP 不在登录白名单中")
 		return
 	}
 
 	captchaCfg := service.GetCaptchaRuntimeConfig()
-	if service.IsCaptchaRequired(ip, req.Username) {
+	if service.IsCaptchaRequired(ip, username) {
 		verifyResult, err := service.VerifyLoginCaptcha(req.Captcha)
 		if err != nil {
 			switch err {
@@ -180,45 +186,19 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		}
 	}
 
-	user, accessToken, refreshToken, accessInfo, refreshInfo, err := h.authService.Login(req.Username, req.Password, req.TOTPCode)
+	user, accessToken, refreshToken, accessInfo, refreshInfo, err := h.authService.Login(username, req.Password, req.TOTPCode)
 	if err == nil {
-		// 先落会话行，落成了才算登录成功。这枚 access 的会话号就是会话行的 jti，撤销全部会话、改密、禁用、删除
-		// 都靠遍历会话行找到它；会话行写不进去还照发 token，签出的就是一枚永远撤销不掉的登录令牌。
-		if sessionErr := service.CreateSessionWithRefresh(user.ID, user.Username, accessInfo.JTI, refreshInfo.JTI, clientType, clientName, ip, ua, accessInfo.ExpiresAt, refreshInfo.ExpiresAt); sessionErr != nil {
+		err = commitLoginSession(user, accessInfo, refreshInfo, clientType, clientName, ip, ua)
+		if err == errLoginSessionNotCreated {
 			response.InternalError(c, "登录失败")
 			return
-		}
-
-		// 会话行落库之后，按 id 重读一次用户，与这次校验时读到的那份比：启用状态、角色、密码哈希、用户名。
-		// 为什么要这一步：管理员的禁用 / 降权 / 重置密码 / 改名 / 删号会调 RevokeAllUserSessions，它只能撤掉
-		// 「当时已经在库里」的会话行。改动如果恰好落在「登录校验完、会话行还没落库」之间，这次的会话行就不在
-		// 那次撤销的范围里，之后也没有路径会再撤它；新令牌每请求只查黑名单、不查用户状态，
-		// 这枚令牌就能在账号已被禁用的情况下一直用到自然过期。
-		// 为什么这样就关住了窗口：管理员的更新早于这次重读，这里看得见，当场撤掉刚建的会话；
-		// 晚于这次重读，会话行已经在库里，管理员随后的 RevokeAllUserSessions 一定遍历得到它。
-		// 本推理依赖「先把用户状态落库、再调 RevokeAllUserSessions」的顺序（删号就是先删用户行、再撤销）：
-		// 反过来先撤销后落库，登录能落在撤销的 Find 之后、落库之前，重读看不到变化，会话行也躲过了那次撤销。
-		// 新增改用户状态的入口必须遵守这个顺序。
-		// 代价是每次登录多一条查询，不在每请求路径上。
-		// 有变化就走下面原有的失败分支：被禁用回 403；其余回 401——密码被重置、改名、删号时这份凭据本来就登不上了，
-		// 角色变了也按 401 处理：这次校验用的账号快照已经过时，重新登录一次就按新角色签发。
-		var latest model.User
-		if database.DB.First(&latest, user.ID).Error != nil || latest.Username != user.Username {
-			err = service.ErrUserNotFound
-		} else if !latest.Enabled {
-			err = service.ErrUserDisabled
-		} else if latest.Password != user.Password || latest.Role != user.Role {
-			err = service.ErrInvalidPassword
-		}
-		if err != nil {
-			service.RevokeSession(accessInfo.JTI, accessInfo.ExpiresAt)
 		}
 	}
 	if err != nil {
 		switch err {
 		case service.ErrUserNotFound, service.ErrInvalidPassword:
-			failedAttempts := service.RecordFailedLogin(ip, req.Username)
-			service.RecordLoginLog(0, req.Username, ip, clientName, ua, 1, "登录失败")
+			failedAttempts := service.RecordFailedLogin(ip, username)
+			service.RecordLoginLog(0, username, ip, clientName, ua, 1, "登录失败")
 			c.JSON(401, gin.H{
 				"error":                  "用户名或密码错误",
 				"code":                   LoginCodeInvalidCredentials,
@@ -229,7 +209,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 				"require_after_failures": captchaCfg.RequireAfterFailures,
 			})
 		case service.ErrUserDisabled:
-			service.RecordLoginLog(0, req.Username, ip, clientName, ua, 1, "登录失败")
+			service.RecordLoginLog(0, username, ip, clientName, ua, 1, "登录失败")
 			response.Forbidden(c, "账号已被禁用")
 		case service.ErrTOTPRequired:
 			c.JSON(401, gin.H{
@@ -242,8 +222,9 @@ func (h *AuthHandler) Login(c *gin.Context) {
 				"require_after_failures": captchaCfg.RequireAfterFailures,
 			})
 		case service.ErrInvalidTOTP:
-			failedAttempts := service.RecordFailedLogin(ip, req.Username)
-			service.RecordLoginLog(0, req.Username, ip, clientName, ua, 1, "登录失败")
+			// 「给了码但错了」属于真失败：失败计数与登录日志照记（口径同上面 ErrUserNotFound 分支）。
+			failedAttempts := service.RecordFailedLogin(ip, username)
+			service.RecordLoginLog(0, username, ip, clientName, ua, 1, "登录失败")
 			c.JSON(401, gin.H{
 				"error":                  "两步验证码错误",
 				"code":                   LoginCodeInvalidTOTP,
@@ -255,20 +236,79 @@ func (h *AuthHandler) Login(c *gin.Context) {
 				"require_after_failures": captchaCfg.RequireAfterFailures,
 			})
 		default:
-			service.RecordFailedLogin(ip, req.Username)
-			service.RecordLoginLog(0, req.Username, ip, clientName, ua, 1, "登录失败")
+			service.RecordFailedLogin(ip, username)
+			service.RecordLoginLog(0, username, ip, clientName, ua, 1, "登录失败")
 			response.InternalError(c, "登录失败")
 		}
 		return
 	}
 
-	service.ClearLoginAttempts(ip, req.Username)
-	service.RecordLoginLog(user.ID, user.Username, ip, clientName, ua, 0, "登录成功")
-	if h.loginNotifications && model.GetRegisteredConfigBool("notify_on_login") {
+	respondLoginSuccess(c, user, accessToken, refreshToken, username, ip, clientName, ua, false, h.loginNotifications)
+}
+
+// errLoginSessionNotCreated：会话行没落成，调用方回 500「登录失败」，不发令牌。
+var errLoginSessionNotCreated = errors.New("登录会话创建失败")
+
+// commitLoginSession 是密码登录与通行密钥登录共用的收尾前半段：落会话行，再按 id 重读用户比对。
+// 返回 errLoginSessionNotCreated 时调用方回 500；返回 service.ErrUserNotFound / ErrUserDisabled / ErrInvalidPassword
+// 时刚建的会话已被撤销，调用方按各自口径回失败；返回 nil 才算登录成功。
+func commitLoginSession(user *model.User, accessInfo, refreshInfo *middleware.TokenInfo, clientType, clientName, ip, ua string) error {
+	// 先落会话行，落成了才算登录成功。这枚 access 的会话号就是会话行的 jti，撤销全部会话、改密、禁用、删除
+	// 都靠遍历会话行找到它；会话行写不进去还照发 token，签出的就是一枚永远撤销不掉的登录令牌。
+	if sessionErr := service.CreateSessionWithRefresh(user.ID, user.Username, accessInfo.JTI, refreshInfo.JTI, clientType, clientName, ip, ua, accessInfo.ExpiresAt, refreshInfo.ExpiresAt); sessionErr != nil {
+		return errLoginSessionNotCreated
+	}
+
+	var err error
+	// 会话行落库之后，按 id 重读一次用户，与这次校验时读到的那份比：启用状态、角色、密码哈希、用户名。
+	// 为什么要这一步：管理员的禁用 / 降权 / 重置密码 / 改名 / 删号会调 RevokeAllUserSessions，它只能撤掉
+	// 「当时已经在库里」的会话行。改动如果恰好落在「登录校验完、会话行还没落库」之间，这次的会话行就不在
+	// 那次撤销的范围里，之后也没有路径会再撤它；新令牌每请求只查黑名单、不查用户状态，
+	// 这枚令牌就能在账号已被禁用的情况下一直用到自然过期。
+	// 为什么这样就关住了窗口：管理员的更新早于这次重读，这里看得见，当场撤掉刚建的会话；
+	// 晚于这次重读，会话行已经在库里，管理员随后的 RevokeAllUserSessions 一定遍历得到它。
+	// 本推理依赖「先把用户状态落库、再调 RevokeAllUserSessions」的顺序（删号就是先删用户行、再撤销）：
+	// 反过来先撤销后落库，登录能落在撤销的 Find 之后、落库之前，重读看不到变化，会话行也躲过了那次撤销。
+	// 新增改用户状态的入口必须遵守这个顺序。
+	// 代价是每次登录多一条查询，不在每请求路径上。
+	// 有变化就交给调用方原有的失败分支：被禁用回 403；其余回 401——密码被重置、改名、删号时这份凭据本来就登不上了，
+	// 角色变了也按 401 处理：这次校验用的账号快照已经过时，重新登录一次就按新角色签发。
+	var latest model.User
+	if database.DB.First(&latest, user.ID).Error != nil || latest.Username != user.Username {
+		err = service.ErrUserNotFound
+	} else if !latest.Enabled {
+		err = service.ErrUserDisabled
+	} else if latest.Password != user.Password || latest.Role != user.Role {
+		err = service.ErrInvalidPassword
+	}
+	if err != nil {
+		service.RevokeSession(accessInfo.JTI, accessInfo.ExpiresAt)
+	}
+	return err
+}
+
+// respondLoginSuccess 是密码登录与通行密钥登录共用的成功收尾：清失败计数、记登录日志、按需发登录通知、回令牌。
+// 响应体两边逐字段相同（message / access_token / refresh_token / user）。
+// attemptUsername 是清失败计数用的用户名：密码登录用去掉首尾空白后的用户名（与计数写入时同一口径），通行密钥登录用账号本身的用户名。
+// viaPasskey 为假时日志、通知文案与改动前逐字不变。
+//   - notifyEnabled 由调用方传入本 handler 实例的登录通知开关：管理后台实例关闭通知，避免同一次登录发两条。
+func respondLoginSuccess(c *gin.Context, user *model.User, accessToken, refreshToken, attemptUsername, ip, clientName, ua string, viaPasskey, notifyEnabled bool) {
+	service.ClearLoginAttempts(ip, attemptUsername)
+	if viaPasskey {
+		service.RecordLoginLogWithMethod(user.ID, user.Username, ip, clientName, ua, 0, "登录成功（通行密钥）", passkeyLoginMethod)
+	} else {
+		service.RecordLoginLog(user.ID, user.Username, ip, clientName, ua, 0, "登录成功")
+	}
+	// 本机版：登录通知受 loginNotifications 开关控制，且经 dispatchLoginNotification 注入点发送（便于测试替换）。
+	if notifyEnabled && model.GetRegisteredConfigBool("notify_on_login") {
+		action := "登录成功。"
+		if viaPasskey {
+			action = "使用通行密钥登录成功。"
+		}
 		go dispatchLoginNotification(
 			"登录成功通知",
-			fmt.Sprintf("用户 %s 于 %s 从 IP %s 登录成功。",
-				user.Username, time.Now().Format("2006-01-02 15:04:05"), ip),
+			fmt.Sprintf("用户 %s 于 %s 从 IP %s %s",
+				user.Username, time.Now().Format("2006-01-02 15:04:05"), ip, action),
 		)
 	}
 
@@ -320,24 +360,32 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	}
 
 	username, _ := c.Get("username")
-	if err := h.authService.ChangePassword(username.(string), req.OldPassword, req.NewPassword); err != nil {
+	removedPasskeys, err := h.authService.ChangePassword(username.(string), req.OldPassword, req.NewPassword)
+	if err != nil {
 		switch err {
 		case service.ErrInvalidPassword:
 			response.BadRequest(c, "当前密码不正确")
-		case service.ErrPasswordTooShort:
-			response.BadRequest(c, "新密码长度需 6-128 位")
+		case service.ErrWeakPassword:
+			response.BadRequest(c, "新"+validator.NewPasswordRuleMessage)
 		default:
 			response.InternalError(c, "修改密码失败")
 		}
 		return
 	}
 
+	// 新密码与清通行密钥已经在同一事务里落库，这里再撤销会话（先落库、再撤销）
 	user, _ := h.authService.GetUser(username.(string))
 	if user != nil {
 		service.RevokeAllUserSessions(user.ID)
 	}
+	recordAudit(c, service.AuditPasswordChange, "修改了自己的登录密码")
 
-	response.Success(c, gin.H{"message": "密码修改成功，请重新登录"})
+	// 确实清掉了通行密钥才多说一句；没有通行密钥时文案与原来逐字相同
+	message := "密码修改成功，请重新登录"
+	if removedPasskeys > 0 {
+		message = fmt.Sprintf("密码修改成功，已添加的 %d 个通行密钥也已清除，请重新登录", removedPasskeys)
+	}
+	response.Success(c, gin.H{"message": message})
 }
 
 func (h *AuthHandler) ChangeUsername(c *gin.Context) {
@@ -379,6 +427,10 @@ func (h *AuthHandler) ChangeUsername(c *gin.Context) {
 	}
 
 	service.RevokeAllUserSessions(user.ID)
+	// 改名之后上下文里还是旧用户名、按它已经查不到用户，所以这里不走 recordAudit，直接用手上的 user.ID
+	userID := user.ID
+	service.RecordSecurityAudit(&userID, currentUsername.(string), service.AuditUsernameChange,
+		fmt.Sprintf("用户名 %s 改为 %s", currentUsername, newUsername), middleware.ResolveClientIP(c))
 	response.Success(c, gin.H{"message": "用户名修改成功，请重新登录", "user": user.ToDict()})
 }
 
@@ -430,6 +482,15 @@ func (h *AuthHandler) UploadAvatar(c *gin.Context) {
 
 	if ext != ".webp" {
 		if _, _, err := image.DecodeConfig(file); err != nil {
+			response.BadRequest(c, "文件不是有效的图片")
+			return
+		}
+		file.Seek(0, io.SeekStart)
+	} else {
+		// 标准库没有 webp 解码器，走不了 DecodeConfig；至少核对文件头是「RIFF????WEBP」，
+		// 不让任意内容改个 .webp 后缀就落进头像目录
+		head := make([]byte, 12)
+		if _, err := io.ReadFull(file, head); err != nil || string(head[0:4]) != "RIFF" || string(head[8:12]) != "WEBP" {
 			response.BadRequest(c, "文件不是有效的图片")
 			return
 		}
@@ -522,16 +583,33 @@ func (h *AuthHandler) ServeAvatar(c *gin.Context) {
 	c.File(filePath)
 }
 
+// publicEntryBodyLimit 是免登录公开入口（登录、初始化、续期、通行密钥登录、开放 API 换令牌）的请求体上限。
+// 这些接口的正常请求体都在几 KB 以内（通行密钥的断言最大也就几 KB），64KB 留足余量。
+const publicEntryBodyLimit = 64 << 10
+
 func (h *AuthHandler) RegisterRoutes(r *gin.RouterGroup) {
 	// /api and /api/v1 receive independent rate-limit buckets.
 	loginLimiter := middleware.RateLimit(5, time.Minute)
+	// 通行密钥登录（issue #175）单独一个限流器：免登录的 begin / finish 共用，每个前缀各自现构造，理由同上
+	passkeyLimiter := middleware.RateLimit(20, time.Minute)
+	// 续期限流：网页与 APP 只在 access 过期（默认 480 小时）收到 401 时才续期一次，
+	// 多个标签页同时 401 也只发一次（request.ts 有排队），30 次/分钟正常使用碰不到，
+	// 只用来挡住拿 refresh 令牌狂刷的请求。
+	refreshLimiter := middleware.RateLimit(30, time.Minute)
+	// 首次初始化只该发生一次，限流宽松些，只防有人在面板刚装好时并发抢注。
+	initLimiter := middleware.RateLimit(10, time.Minute)
+	// 公开入口统一给请求体封顶，理由见 middleware.BodyLimit。
+	bodyLimit := middleware.BodyLimit(publicEntryBodyLimit)
+
 	auth := r.Group("/auth")
 	{
 		auth.GET("/check-init", h.CheckInit)
-		auth.POST("/init", h.Init)
-		auth.POST("/login", loginLimiter, h.Login)
+		auth.POST("/init", initLimiter, bodyLimit, h.Init)
+		auth.POST("/login", loginLimiter, bodyLimit, h.Login)
+		auth.POST("/passkey/login/begin", passkeyLimiter, bodyLimit, h.PasskeyLoginBegin)
+		auth.POST("/passkey/login/finish", passkeyLimiter, bodyLimit, h.PasskeyLoginFinish)
 		auth.POST("/logout", middleware.JWTAuth(), h.Logout)
-		auth.POST("/refresh", h.Refresh)
+		auth.POST("/refresh", refreshLimiter, bodyLimit, h.Refresh)
 		auth.GET("/user", middleware.JWTAuth(), h.GetUser)
 		auth.PUT("/password", middleware.JWTAuth(), h.ChangePassword)
 		auth.PUT("/username", middleware.JWTAuth(), h.ChangeUsername)

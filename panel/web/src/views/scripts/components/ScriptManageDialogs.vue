@@ -101,14 +101,16 @@ watch(showVersionDiffDialog, (visible) => {
   <el-dialog v-model="showCreateFileDialog" title="新建文件" :width="isMobile ? '90%' : '480px'" :fullscreen="isMobile">
     <el-form :label-width="isMobile ? 'auto' : '80px'" :label-position="isMobile ? 'top' : 'right'">
       <el-form-item label="上级目录">
-        <!-- 目录很多时允许直接输入关键词筛选，避免用户只能滚动查找。 -->
+        <!-- 目录很多时允许直接输入关键词筛选，避免用户只能滚动查找。
+             allow-create：懒加载目录（#183）下面的子目录不在下拉里，可以直接输入相对路径；路径由后端统一校验。 -->
         <el-select
           v-model="newFileParent"
-          placeholder="输入关键词搜索目录，留空为根目录"
+          placeholder="选择目录，或直接输入路径（如 jd/utils），留空为根目录"
           clearable
           filterable
+          allow-create
           default-first-option
-          no-match-text="没有匹配的目录"
+          no-match-text="没有匹配的目录，回车直接使用输入的路径"
           no-data-text="暂无可选目录"
           style="width: 100%"
         >
@@ -129,14 +131,16 @@ watch(showVersionDiffDialog, (visible) => {
   <el-dialog v-model="showCreateDirDialog" title="新建目录" :width="isMobile ? '90%' : '480px'" :fullscreen="isMobile">
     <el-form :label-width="isMobile ? 'auto' : '80px'" :label-position="isMobile ? 'top' : 'right'">
       <el-form-item label="上级目录">
-        <!-- 目录很多时允许直接输入关键词筛选，避免用户只能滚动查找。 -->
+        <!-- 目录很多时允许直接输入关键词筛选，避免用户只能滚动查找。
+             allow-create：懒加载目录（#183）下面的子目录不在下拉里，可以直接输入相对路径；路径由后端统一校验。 -->
         <el-select
           v-model="newDirParent"
-          placeholder="输入关键词搜索目录，留空为根目录"
+          placeholder="选择目录，或直接输入路径（如 jd/utils），留空为根目录"
           clearable
           filterable
+          allow-create
           default-first-option
-          no-match-text="没有匹配的目录"
+          no-match-text="没有匹配的目录，回车直接使用输入的路径"
           no-data-text="暂无可选目录"
           style="width: 100%"
         >
@@ -227,6 +231,7 @@ watch(showVersionDiffDialog, (visible) => {
     :fullscreen="isMobile"
     :top="isMobile ? '0' : '4vh'"
     :close-on-click-modal="false"
+    class="script-version-diff-dialog"
     append-to-body
     destroy-on-close
   >
@@ -237,11 +242,11 @@ watch(showVersionDiffDialog, (visible) => {
     >
       <div class="version-diff-header">
         <div class="version-diff-side">
-          <span class="version-diff-caption">左侧：历史代码</span>
+          <span class="version-diff-caption">{{ isMobile ? '红底删除：历史代码' : '左侧：历史代码' }}</span>
           <strong>{{ versionDiffOriginalTitle || '历史版本' }}</strong>
         </div>
         <div class="version-diff-side version-diff-side--current">
-          <span class="version-diff-caption">右侧：当前代码</span>
+          <span class="version-diff-caption">{{ isMobile ? '绿底新增：当前代码' : '右侧：当前代码' }}</span>
           <strong>{{ versionDiffModifiedTitle || '当前代码' }}</strong>
         </div>
       </div>
@@ -290,14 +295,15 @@ watch(showVersionDiffDialog, (visible) => {
   <el-dialog v-model="showUploadDialog" title="上传文件" :width="isMobile ? '90%' : '480px'" :fullscreen="isMobile" destroy-on-close>
     <el-form :label-width="isMobile ? 'auto' : '80px'" :label-position="isMobile ? 'top' : 'right'">
       <el-form-item label="目标目录">
-        <!-- 上传目标目录也支持输入关键词筛选，和新建文件/目录保持一致。 -->
+        <!-- 上传目标目录也支持输入关键词筛选与直接输入路径（allow-create），和新建文件/目录保持一致。 -->
         <el-select
           v-model="uploadDir"
-          placeholder="输入关键词搜索目录，留空为根目录"
+          placeholder="选择目录，或直接输入路径（如 jd/utils），留空为根目录"
           clearable
           filterable
+          allow-create
           default-first-option
-          no-match-text="没有匹配的目录"
+          no-match-text="没有匹配的目录，回车直接使用输入的路径"
           no-data-text="暂无可选目录"
           style="width: 100%"
         >
@@ -367,7 +373,15 @@ watch(showVersionDiffDialog, (visible) => {
 .version-diff-dialog {
   display: flex;
   flex-direction: column;
-  height: calc(92vh - 80px);
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+
+  // 覆写 CodeDiffEditor 内层默认 min-height: 420px，防止矮屏/移动全屏下把 flex 容器撑爆出双滚动条
+  :deep(.code-diff-wrapper) {
+    min-height: 0;
+    height: 100%;
+  }
 }
 
 .version-diff-header {
@@ -375,6 +389,7 @@ watch(showVersionDiffDialog, (visible) => {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 12px;
+  flex-shrink: 0;
 }
 
 .version-diff-side {
@@ -410,6 +425,7 @@ watch(showVersionDiffDialog, (visible) => {
   gap: 12px;
   margin-bottom: 12px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .version-diff-summary {
@@ -445,15 +461,15 @@ watch(showVersionDiffDialog, (visible) => {
 }
 
 .version-diff-empty {
-  flex: 1;
-  min-height: 62vh;
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   border: 1px dashed var(--el-border-color);
-  // 空态占位区是整块虚线容器（占满 62vh）→ surface 档
+  // 空态占位区是整块虚线容器 → surface 档
   border-radius: var(--dd-radius-surface);
-  background: color-mix(in srgb, var(--el-fill-color-light) 72%, white);
+  background: color-mix(in srgb, var(--el-fill-color-light) 72%, var(--dd-surface-solid));
 }
 
 .version-diff-empty-copy {
@@ -487,10 +503,6 @@ watch(showVersionDiffDialog, (visible) => {
     text-align: left;
   }
 
-  .version-diff-editor {
-    min-height: calc(100dvh - 220px);
-  }
-
   .version-diff-toolbar {
     align-items: stretch;
   }
@@ -498,9 +510,28 @@ watch(showVersionDiffDialog, (visible) => {
   .version-diff-switch {
     justify-content: space-between;
   }
+}
+</style>
 
-  .version-diff-empty {
-    min-height: calc(100dvh - 220px);
+<style lang="scss">
+// 版本对比弹窗挂了 append-to-body，必须用非 scoped 样式定高并锁死 .el-dialog__body 纵排无滚动，
+// 把滚动完全交给内部 Diff 编辑器，消除矮屏裁切与双滚动条。
+.script-version-diff-dialog {
+  display: flex;
+  flex-direction: column;
+  height: min(88dvh, 860px);
+
+  &.is-fullscreen {
+    height: 100%;
+    max-height: 100%;
+  }
+
+  .el-dialog__body {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
 }
 </style>

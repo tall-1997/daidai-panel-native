@@ -129,6 +129,10 @@ func TrimNpmCache() {
 }
 
 func NewNpmInstallCommand(packageName string) (*exec.Cmd, error) {
+	// 以 - 开头的包名会被 npm 当成选项（如 --registry），见 rejectOptionLikePackageName。
+	if err := rejectOptionLikePackageName(packageName); err != nil {
+		return nil, err
+	}
 	nodeDir := filepath.Join(config.C.Data.Dir, "deps", "nodejs")
 	cacheDir := filepath.Join(config.C.Data.Dir, "deps", "cache", "npm")
 	if err := ensureNodePackageManifest(nodeDir); err != nil {

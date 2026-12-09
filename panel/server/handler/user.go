@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 
 	"daidai-panel/database"
 	"daidai-panel/middleware"
@@ -12,6 +14,7 @@ import (
 	"daidai-panel/service"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 type UserHandler struct{}
@@ -66,8 +69,8 @@ func (h *UserHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "用户名需 1-32 位，支持中文、字母、数字和下划线")
 		return
 	}
-	if !validator.ValidatePassword(req.Password) {
-		response.BadRequest(c, "密码长度需 6-128 位")
+	if !validator.ValidateNewPassword(req.Password) {
+		response.BadRequest(c, validator.NewPasswordRuleMessage)
 		return
 	}
 	if req.Role == "" {
@@ -101,6 +104,7 @@ func (h *UserHandler) Create(c *gin.Context) {
 		response.InternalError(c, "创建用户失败")
 		return
 	}
+	recordAudit(c, service.AuditUserCreate, fmt.Sprintf("新建用户 %s（角色 %s）", user.Username, user.Role))
 
 	response.Created(c, gin.H{"message": "创建成功", "data": user.ToDict()})
 }
@@ -135,13 +139,29 @@ func (h *UserHandler) Update(c *gin.Context) {
 		updates["enabled"] = *req.Enabled
 	}
 
+	updated := false
 	if len(updates) > 0 {
-		database.DB.Model(&user).Updates(updates)
+		updated = database.DB.Model(&user).Updates(updates).Error == nil
 	}
 
 	database.DB.First(&user, userID)
 	if len(updates) > 0 {
 		service.RevokeAllUserSessions(user.ID)
+	}
+	// 审计只在真的写进库之后记：写库失败时响应保持原样，但不留「改过」的痕迹
+	if updated {
+		var changes []string
+		if role, ok := updates["role"]; ok {
+			changes = append(changes, fmt.Sprintf("角色改为 %v", role))
+		}
+		if enabled, ok := updates["enabled"].(bool); ok {
+			if enabled {
+				changes = append(changes, "启用")
+			} else {
+				changes = append(changes, "禁用")
+			}
+		}
+		recordAudit(c, service.AuditUserUpdate, fmt.Sprintf("修改用户 %s：%s", user.Username, strings.Join(changes, "，")))
 	}
 	response.Success(c, gin.H{"message": "更新成功", "data": user.ToDict()})
 }
@@ -170,11 +190,23 @@ func (h *UserHandler) Delete(c *gin.Context) {
 	// 用户行随后被删，这行会话成了孤儿，再没有哪条改用户状态的路径会撤它，
 	// 被删的管理员能拿着这枚 access 调管理员接口到自然过期。
 	// 删不掉就回 500、不撤销：用户还在、状态没变，按同一口径不需要撤销。
-	if err := database.DB.Delete(&user).Error; err != nil {
+	// 通行密钥行跟用户行在同一个事务里删：SQLite 删掉最大 id 的用户后新建用户可能复用这个 id，
+	// 留着孤儿行，新用户就会继承被删用户的通行密钥。
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&user).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", user.ID).Delete(&model.Passkey{}).Error; err != nil {
+			return err
+		}
+		// 「需要关注」已读记录同理（#186）：id 被新用户复用时，不能让他继承被删用户的已读状态。
+		return tx.Where("user_id = ?", user.ID).Delete(&model.AttentionRead{}).Error
+	}); err != nil {
 		response.InternalError(c, "删除用户失败")
 		return
 	}
 	service.RevokeAllUserSessions(user.ID)
+	recordAudit(c, service.AuditUserDelete, "删除用户 "+user.Username)
 	response.Success(c, gin.H{"message": "删除成功"})
 }
 
@@ -195,8 +227,8 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 		return
 	}
 
-	if !validator.ValidatePassword(req.Password) {
-		response.BadRequest(c, "密码长度需 6-128 位")
+	if !validator.ValidateNewPassword(req.Password) {
+		response.BadRequest(c, validator.NewPasswordRuleMessage)
 		return
 	}
 
@@ -206,9 +238,20 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 		return
 	}
 
-	database.DB.Model(&user).Update("password", hashed)
+	// 新密码与清掉该用户的全部通行密钥放在同一事务里；落库之后再撤销会话（先落库、再撤销）
+	removedPasskeys, err := service.SetPasswordAndClearPasskeys(user.ID, hashed)
+	if err != nil {
+		response.InternalError(c, "密码重置失败")
+		return
+	}
 	service.RevokeAllUserSessions(user.ID)
-	response.Success(c, gin.H{"message": "密码重置成功"})
+	recordAudit(c, service.AuditUserPasswordReset, "重置用户 "+user.Username+" 的密码")
+	// 确实清掉了通行密钥才多说一句；没有通行密钥时文案与原来逐字相同
+	message := "密码重置成功"
+	if removedPasskeys > 0 {
+		message = fmt.Sprintf("密码重置成功，该用户已添加的 %d 个通行密钥也已清除", removedPasskeys)
+	}
+	response.Success(c, gin.H{"message": message})
 }
 
 func (h *UserHandler) RegisterRoutes(r *gin.RouterGroup) {

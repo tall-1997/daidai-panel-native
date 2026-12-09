@@ -22,6 +22,39 @@ func Setup(engine *gin.Engine) {
 	engine.Use(middleware.CORS())
 	engine.Use(middleware.SecurityHeaders())
 
+	registerBusinessRoutes(engine)
+
+	engine.GET("/robots.txt", func(c *gin.Context) {
+		c.Data(200, "text/plain; charset=utf-8", []byte("User-agent: *\nDisallow: /\n"))
+	})
+
+	engine.GET("/api/v1/version", func(c *gin.Context) {
+		c.JSON(200, gin.H{
+			"version":     handler.Version,
+			"api_version": "v1",
+			"framework":   "gin",
+		})
+	})
+	engine.GET("/api/v1/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "ok"})
+	})
+
+	engine.GET("/api/version", func(c *gin.Context) {
+		c.JSON(200, gin.H{
+			"version":     handler.Version,
+			"api_version": "v1",
+			"framework":   "gin",
+		})
+	})
+	engine.GET("/api/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{"status": "ok"})
+	})
+}
+
+// registerBusinessRoutes 是桌面服务端与 Android 本机面板共用的业务路由注册清单。
+// 两端必须逐条一致：移动端路由契约（contracts/backend-api-mobile.json）就是拿它和
+// CanonicalMobileRoutes() 对出来的，任何只在一端注册的路由都会被契约检查判为漂移。
+func registerBusinessRoutes(engine *gin.Engine) {
 	v1 := engine.Group("/api/v1")
 	legacy := engine.Group("/api")
 
@@ -44,7 +77,7 @@ func Setup(engine *gin.Engine) {
 	sponsorHandler := handler.NewSponsorHandler()
 	androidRuntimeHandler := handler.NewAndroidRuntimeHandler()
 	terminalHandler := handler.NewTerminalHandler()
-
+	processHandler := handler.NewProcessHandler()
 	authHandler.RegisterRoutes(v1)
 	authHandler.RegisterRoutes(legacy)
 
@@ -103,6 +136,9 @@ func Setup(engine *gin.Engine) {
 	terminalHandler.RegisterRoutes(v1)
 	terminalHandler.RegisterRoutes(legacy)
 
+	// 「后台进程」页（#176）：/system/processes 单独一个 handler，不往 system.go 里塞
+	processHandler.RegisterRoutes(v1)
+	processHandler.RegisterRoutes(legacy)
 	// 内置 MCP 服务（issue #128）。它的工具调用会在进程内回放到上面这些 /api/v1 接口，
 	// 所以要把 engine 本身交给它；回放发生在请求期，届时所有路由（含静态前端）都已注册完。
 	mcpHandler := handler.NewMCPHandler(engine)
@@ -114,32 +150,6 @@ func Setup(engine *gin.Engine) {
 	wecomCallbackHandler := handler.NewWecomCallbackHandler(engine)
 	wecomCallbackHandler.RegisterRoutes(v1)
 	wecomCallbackHandler.RegisterRoutes(legacy)
-
-	engine.GET("/robots.txt", func(c *gin.Context) {
-		c.Data(200, "text/plain; charset=utf-8", []byte("User-agent: *\nDisallow: /\n"))
-	})
-
-	engine.GET("/api/v1/version", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"version":     handler.Version,
-			"api_version": "v1",
-			"framework":   "gin",
-		})
-	})
-	engine.GET("/api/v1/health", func(c *gin.Context) {
-		c.JSON(200, gin.H{"status": "ok"})
-	})
-
-	engine.GET("/api/version", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"version":     handler.Version,
-			"api_version": "v1",
-			"framework":   "gin",
-		})
-	})
-	engine.GET("/api/health", func(c *gin.Context) {
-		c.JSON(200, gin.H{"status": "ok"})
-	})
 }
 
 // --- 本机版（Android）扩展：管理路由与元数据路由 ---

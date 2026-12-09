@@ -19,8 +19,8 @@ func TestMobileRouteContract(t *testing.T) {
 	mobileRoutes := routeKeys(CanonicalMobileRoutes())
 	engine := gin.New()
 	SetupMobileFull(engine, ManagementSecurity{LocalToken: "token", Host: "127.0.0.1"}, NewMobilePlatform(CapabilitySnapshot{Version: 1}))
-	if len(contracts) != 509 {
-		t.Fatalf("contracts=%d want=509", len(contracts))
+	if len(contracts) != 543 {
+		t.Fatalf("contracts=%d want=543", len(contracts))
 	}
 	for _, contract := range contracts {
 		contract := contract
@@ -73,8 +73,8 @@ func TestMobileRouteContract(t *testing.T) {
 func TestSetupMobileFullRegistersEveryServerRoute(t *testing.T) {
 	server := CanonicalServerRoutes()
 	mobile := CanonicalMobileRoutes()
-	if len(server) != 509 {
-		t.Fatalf("canonical server routes=%d want=509", len(server))
+	if len(server) != 543 {
+		t.Fatalf("canonical server routes=%d want=543", len(server))
 	}
 	if diff := DiffRoutes(server, mobile); len(diff.MissingFromMobile) != 0 || len(diff.MissingFromServer) != 0 {
 		t.Fatalf("mobile route diff is not empty: %+v", diff)
@@ -206,8 +206,9 @@ func TestEveryMobileCapabilityRouteHonorsGateState(t *testing.T) {
 	testutil.SetupTestEnv(t)
 	accessToken := testutil.MustCreateAccessToken(t, "admin", "admin")
 	capabilityRoutes := MobileCapabilityRoutes()
-	if len(capabilityRoutes) != 60 {
-		t.Fatalf("capability routes=%d want=60", len(capabilityRoutes))
+	// 60 条 v3.4.0 基线 + 4 条 v4.0.7 新增的「后台进程」路由（GET/POST 各自 /api 与 /api/v1 两个前缀）。
+	if len(capabilityRoutes) != 64 {
+		t.Fatalf("capability routes=%d want=64", len(capabilityRoutes))
 	}
 	for _, state := range []struct {
 		name       string

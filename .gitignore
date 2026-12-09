@@ -4,3 +4,5 @@ __pycache__/
 *.py[cod]
 logcat.txt
 .monkeycode-tmp-files/
+# app/scripts/android_app_smoke_test.py 在非设备环境下会写出这份结果文件，别提交
+daidai_app_smoke_test_output.json

@@ -1,20 +1,24 @@
+// 16 色与 256 色基础槽位输出 CSS 变量（var(--dd-ansi-*)），由 global.scss 根据日志底色明暗
+// （html[data-dd-log-tone="light|dark"]）切换亮底加深版 / 暗底提亮版调色板，避免浅底黄白字近乎隐身。
 const ANSI_COLORS: Record<number, string> = {
-  30: '#4d4d4d', 31: '#cd3131', 32: '#0dbc79', 33: '#e5e510',
-  34: '#2472c8', 35: '#bc3fbc', 36: '#11a8cd', 37: '#e5e5e5',
-  90: '#666666', 91: '#f14c4c', 92: '#23d18b', 93: '#f5f543',
-  94: '#3b8eea', 95: '#d670d6', 96: '#29b8db', 97: '#ffffff',
+  30: 'var(--dd-ansi-30, #4d4d4d)', 31: 'var(--dd-ansi-31, #cd3131)', 32: 'var(--dd-ansi-32, #0dbc79)', 33: 'var(--dd-ansi-33, #e5e510)',
+  34: 'var(--dd-ansi-34, #2472c8)', 35: 'var(--dd-ansi-35, #bc3fbc)', 36: 'var(--dd-ansi-36, #11a8cd)', 37: 'var(--dd-ansi-37, #e5e5e5)',
+  90: 'var(--dd-ansi-90, #666666)', 91: 'var(--dd-ansi-91, #f14c4c)', 92: 'var(--dd-ansi-92, #23d18b)', 93: 'var(--dd-ansi-93, #f5f543)',
+  94: 'var(--dd-ansi-94, #3b8eea)', 95: 'var(--dd-ansi-95, #d670d6)', 96: 'var(--dd-ansi-96, #29b8db)', 97: 'var(--dd-ansi-97, #ffffff)',
 }
 
 const ANSI_BG_COLORS: Record<number, string> = {
-  40: '#4d4d4d', 41: '#cd3131', 42: '#0dbc79', 43: '#e5e510',
-  44: '#2472c8', 45: '#bc3fbc', 46: '#11a8cd', 47: '#e5e5e5',
-  100: '#666666', 101: '#f14c4c', 102: '#23d18b', 103: '#f5f543',
-  104: '#3b8eea', 105: '#d670d6', 106: '#29b8db', 107: '#ffffff',
+  40: 'var(--dd-ansi-bg-40, #4d4d4d)', 41: 'var(--dd-ansi-bg-41, #cd3131)', 42: 'var(--dd-ansi-bg-42, #0dbc79)', 43: 'var(--dd-ansi-bg-43, #e5e510)',
+  44: 'var(--dd-ansi-bg-44, #2472c8)', 45: 'var(--dd-ansi-bg-45, #bc3fbc)', 46: 'var(--dd-ansi-bg-46, #11a8cd)', 47: 'var(--dd-ansi-bg-47, #e5e5e5)',
+  100: 'var(--dd-ansi-bg-100, #666666)', 101: 'var(--dd-ansi-bg-101, #f14c4c)', 102: 'var(--dd-ansi-bg-102, #23d18b)', 103: 'var(--dd-ansi-bg-103, #f5f543)',
+  104: 'var(--dd-ansi-bg-104, #3b8eea)', 105: 'var(--dd-ansi-bg-105, #d670d6)', 106: 'var(--dd-ansi-bg-106, #29b8db)', 107: 'var(--dd-ansi-bg-107, #ffffff)',
 }
 
 const ANSI_256_BASE_COLORS = [
-  '#000000', '#800000', '#008000', '#808000', '#000080', '#800080', '#008080', '#c0c0c0',
-  '#808080', '#ff0000', '#00ff00', '#ffff00', '#0000ff', '#ff00ff', '#00ffff', '#ffffff',
+  'var(--dd-ansi-30, #4d4d4d)', 'var(--dd-ansi-31, #cd3131)', 'var(--dd-ansi-32, #0dbc79)', 'var(--dd-ansi-33, #e5e510)',
+  'var(--dd-ansi-34, #2472c8)', 'var(--dd-ansi-35, #bc3fbc)', 'var(--dd-ansi-36, #11a8cd)', 'var(--dd-ansi-37, #e5e5e5)',
+  'var(--dd-ansi-90, #666666)', 'var(--dd-ansi-91, #f14c4c)', 'var(--dd-ansi-92, #23d18b)', 'var(--dd-ansi-93, #f5f543)',
+  'var(--dd-ansi-94, #3b8eea)', 'var(--dd-ansi-95, #d670d6)', 'var(--dd-ansi-96, #29b8db)', 'var(--dd-ansi-97, #ffffff)',
 ] as const
 
 const HTML_ESCAPE_MAP: Record<string, string> = {
@@ -336,14 +340,52 @@ export interface TerminalLineBuffer {
    * `commitBoundary` 为 true 时，若本批既没换行也没出现裸 `\r`，才把当前行落定。
    */
   append(chunk: string, commitBoundary?: boolean): void
-  /** 取渲染窗口内的块；`windowChunks <= 0` 表示不封顶 */
-  visibleChunks(windowChunks?: number): TerminalRenderChunk[]
-  /** 渲染窗口之外被省略的行数 */
-  omittedLineCount(windowChunks?: number): number
-  /** 正在刷新的当前行 HTML（已带上与历史行之间的换行） */
-  pendingLineHtml(): string
+  /**
+   * 取渲染窗口内的块；`windowChunks <= 0` 表示不封顶。
+   * 传 `accountTag`（账号序号）时只取带 `[变量名#该序号] ` 前缀的行，见 accountTags。
+   */
+  visibleChunks(windowChunks?: number, accountTag?: number | null): TerminalRenderChunk[]
+  /** 渲染窗口之外被省略的行数（传 accountTag 时按该序号的行数算） */
+  omittedLineCount(windowChunks?: number, accountTag?: number | null): number
+  /** 正在刷新的当前行 HTML（已带上与历史行之间的换行）；传 accountTag 时当前行不属于该序号就返回空串 */
+  pendingLineHtml(accountTag?: number | null): string
+  /**
+   * 已落定的行里出现过的账号序号（conc 按账号并发时每行带的 `[变量名#序号] ` 前缀），升序。
+   * 没有新序号出现时返回同一个数组，方便调用方直接比较引用。
+   */
+  accountTags(): number[]
   /** 还原成纯文本，供复制/下载使用；按需调用，不进渲染路径 */
   toText(): string
+}
+
+// conc 按账号并发时，服务端给每个账号进程的每行输出加 `[变量名#序号] ` 前缀
+// （server/service/script_runner.go 的 prefixedOutput / 开始执行 / 执行完成那几行）。
+// 前缀是服务端拼在行首的纯文本，不会被 ANSI 序列隔开；「[按账号并发] …」这类说明行没有 #序号，匹配不上。
+const ACCOUNT_TAG_PATTERN = /^\[[^[\]\s#]+#(\d+)\] /
+
+/** 解析行首的账号序号前缀，没有前缀返回 -1 */
+function parseAccountTag(raw: string): number {
+  // 绝大多数行不以 '[' 开头，先比一个字符就能跳过正则
+  if (raw.charCodeAt(0) !== 91) return -1
+  const match = ACCOUNT_TAG_PATTERN.exec(raw)
+  return match ? Number(match[1]) : -1
+}
+
+/**
+ * 某个账号序号的行：提交时只记行下标（增量、开销可忽略），
+ * HTML 等用户真的选中这个序号时才按需补渲染，没人看过滤就不多花一遍 ANSI 解析。
+ */
+interface AccountTagLines {
+  /** 该序号的行在 lines 里的下标，升序 */
+  indices: number[]
+  /** 已补渲染的单行 HTML，下标与 indices 对应；块封口后对应项会被清空释放 */
+  html: string[]
+  sealed: Map<number, string>
+  /**
+   * 该序号最后一个已渲染行结束时的 ANSI 状态。
+   * 每个账号是独立进程，颜色只在自己的行之间延续，不受别的账号交错输出影响。
+   */
+  state: AnsiSgrState
 }
 
 export function createTerminalLineBuffer(): TerminalLineBuffer {
@@ -355,14 +397,40 @@ export function createTerminalLineBuffer(): TerminalLineBuffer {
   let committedBytes = 0
   let pending = ''
   let pendingCarriageReturn = false
+  // 账号序号 -> 该序号的行；sortedAccountTags 只在出现新序号时重建
+  let accountLines = new Map<number, AccountTagLines>()
+  let sortedAccountTags: number[] = []
 
   function commitLine(raw: string) {
     const rendered = renderAnsiSegment(normalizeAnsi(raw), lastLineState)
     // 行之间的 '\n' 也要算进字节数，才能和旧的 Blob(整份文本) 口径一致
     committedBytes += utf8ByteLength(raw) + (lines.length > 0 ? 1 : 0)
+    // 顺手记下账号序号：只记下标，不渲染
+    const tag = parseAccountTag(raw)
+    if (tag >= 0) {
+      let entry = accountLines.get(tag)
+      if (!entry) {
+        entry = { indices: [], html: [], sealed: new Map(), state: ANSI_INITIAL_SGR_STATE }
+        accountLines.set(tag, entry)
+        sortedAccountTags = [...accountLines.keys()].sort((a, b) => a - b)
+      }
+      entry.indices.push(lines.length)
+    }
     lines.push(raw)
     lineHtml.push(rendered.html)
     lastLineState = rendered.state
+  }
+
+  // 把某个序号还没渲染的行补齐（只渲染新增的那几行），返回该序号的数据；序号不存在返回 undefined
+  function catchUpAccountLines(tag: number): AccountTagLines | undefined {
+    const entry = accountLines.get(tag)
+    if (!entry) return undefined
+    for (let k = entry.html.length; k < entry.indices.length; k++) {
+      const rendered = renderAnsiSegment(normalizeAnsi(lines[entry.indices[k]!]!), entry.state)
+      entry.html.push(rendered.html)
+      entry.state = rendered.state
+    }
+    return entry
   }
 
   function append(chunk: string, commitBoundary = false) {
@@ -448,35 +516,32 @@ export function createTerminalLineBuffer(): TerminalLineBuffer {
     pendingCarriageReturn = carriageReturnPending
   }
 
-  function chunkCount(): number {
-    return Math.ceil(lineHtml.length / TERMINAL_RENDER_CHUNK_SIZE)
-  }
-
-  function chunkHtml(index: number): string {
+  // 完整日志与按序号过滤共用同一套分块逻辑，区别只是传进来的单行 HTML 数组和封口缓存
+  function chunkHtml(index: number, htmlLines: string[], sealedCache: Map<number, string>): string {
     const start = index * TERMINAL_RENDER_CHUNK_SIZE
-    if (start >= lineHtml.length) return ''
-    const end = Math.min(start + TERMINAL_RENDER_CHUNK_SIZE, lineHtml.length)
+    if (start >= htmlLines.length) return ''
+    const end = Math.min(start + TERMINAL_RENDER_CHUNK_SIZE, htmlLines.length)
     // 一个块只有在「写满」且「后面还有内容」时才算封口：
     // 此时它固定以一个换行结尾，内容不会再变，可以永久缓存。
-    const sealed = end - start === TERMINAL_RENDER_CHUNK_SIZE && end < lineHtml.length
+    const sealed = end - start === TERMINAL_RENDER_CHUNK_SIZE && end < htmlLines.length
     if (!sealed) {
-      return lineHtml.slice(start, end).join('\n')
+      return htmlLines.slice(start, end).join('\n')
     }
-    const cached = sealedChunkHtml.get(index)
+    const cached = sealedCache.get(index)
     if (cached !== undefined) return cached
-    const html = `${lineHtml.slice(start, end).join('\n')}\n`
-    sealedChunkHtml.set(index, html)
+    const html = `${htmlLines.slice(start, end).join('\n')}\n`
+    sealedCache.set(index, html)
     // 封口后块内单行 HTML 不会再被读取，释放掉，
     // 避免超长日志同时留着「按行」和「按块」两份 HTML
     for (let i = start; i < end; i++) {
-      lineHtml[i] = ''
+      htmlLines[i] = ''
     }
     return html
   }
 
-  function firstVisibleChunk(windowChunks: number): number {
+  function firstVisibleChunk(windowChunks: number, lineTotal: number): number {
     if (!windowChunks || windowChunks <= 0) return 0
-    return Math.max(0, chunkCount() - windowChunks)
+    return Math.max(0, Math.ceil(lineTotal / TERMINAL_RENDER_CHUNK_SIZE) - windowChunks)
   }
 
   return {
@@ -504,25 +569,50 @@ export function createTerminalLineBuffer(): TerminalLineBuffer {
       committedBytes = 0
       pending = ''
       pendingCarriageReturn = false
+      accountLines = new Map()
+      sortedAccountTags = []
     },
     append,
-    visibleChunks(windowChunks = 0) {
-      const total = chunkCount()
-      const start = firstVisibleChunk(windowChunks)
+    visibleChunks(windowChunks = 0, accountTag = null) {
+      // 按序号过滤：只用该序号自己的行和封口缓存，块序号同样从 0 起算
+      let htmlLines = lineHtml
+      let sealedCache = sealedChunkHtml
+      if (accountTag !== null && accountTag !== undefined) {
+        const entry = catchUpAccountLines(accountTag)
+        if (!entry) return []
+        htmlLines = entry.html
+        sealedCache = entry.sealed
+      }
+      const total = Math.ceil(htmlLines.length / TERMINAL_RENDER_CHUNK_SIZE)
+      const start = firstVisibleChunk(windowChunks, htmlLines.length)
       const chunks: TerminalRenderChunk[] = []
       for (let i = start; i < total; i++) {
-        chunks.push({ key: i, html: chunkHtml(i) })
+        chunks.push({ key: i, html: chunkHtml(i, htmlLines, sealedCache) })
       }
       return chunks
     },
-    omittedLineCount(windowChunks = 0) {
-      return firstVisibleChunk(windowChunks) * TERMINAL_RENDER_CHUNK_SIZE
+    omittedLineCount(windowChunks = 0, accountTag = null) {
+      let lineTotal = lines.length
+      if (accountTag !== null && accountTag !== undefined) {
+        lineTotal = accountLines.get(accountTag)?.indices.length ?? 0
+      }
+      return firstVisibleChunk(windowChunks, lineTotal) * TERMINAL_RENDER_CHUNK_SIZE
     },
-    pendingLineHtml() {
+    pendingLineHtml(accountTag = null) {
       if (pending === '') return ''
+      if (accountTag !== null && accountTag !== undefined) {
+        // 当前行不属于选中的序号就不显示；属于的话接着该序号自己的 ANSI 状态往下渲染
+        if (parseAccountTag(pending) !== accountTag) return ''
+        const entry = catchUpAccountLines(accountTag)
+        const html = renderAnsiSegment(normalizeAnsi(pending), entry?.state ?? ANSI_INITIAL_SGR_STATE).html
+        return entry && entry.indices.length > 0 ? `\n${html}` : html
+      }
       const html = renderAnsiSegment(normalizeAnsi(pending), lastLineState).html
       // 历史行块之间不带前导换行，所以当前行要自己补上与上一行的分隔
       return lines.length > 0 ? `\n${html}` : html
+    },
+    accountTags() {
+      return sortedAccountTags
     },
     toText() {
       if (lines.length === 0) return pending

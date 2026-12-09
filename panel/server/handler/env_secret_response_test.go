@@ -38,7 +38,7 @@ func TestEnvResponsesRedactSecretValuesByDefault(t *testing.T) {
 	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
 	headers := map[string]string{"Authorization": "Bearer " + token}
 
-	createRec := performJSONRequest(engine, http.MethodPost, "/api/v1/envs", `{"name":"SECRET_TOKEN","value":"super-secret"}`, headers, "")
+	createRec := performJSONRequest(engine, http.MethodPost, "/api/v1/envs", `{"name":"SECRET_TOKEN","value":"super-secret","secret":true}`, headers, "")
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("expected create 201, got %d body=%s", createRec.Code, createRec.Body.String())
 	}
@@ -107,7 +107,8 @@ func TestEnvResponsesRedactSecretValuesByDefault(t *testing.T) {
 	}
 }
 
-func TestEnvResponsesRedactLegacyPlaintextValuesByDefault(t *testing.T) {
+// 本机版契约：只有显式标记 secret 的变量才遮蔽；普通变量（含历史遗留明文行）按上游口径明文回显。
+func TestEnvResponsesDoNotRedactNonSecretValues(t *testing.T) {
 	testutil.SetupTestEnv(t)
 
 	engine := newProtectedRouter()
@@ -135,8 +136,8 @@ func TestEnvResponsesRedactLegacyPlaintextValuesByDefault(t *testing.T) {
 			data = items[0]
 		}
 		item := data.(map[string]interface{})
-		if got := item["value"]; got != service.RedactedEnvSecretValue {
-			t.Fatalf("%s response leaked legacy plaintext: %#v", path, got)
+		if got := item["value"]; got != "legacy-secret" {
+			t.Fatalf("%s should return plaintext for non-secret value, got %#v", path, got)
 		}
 	}
 }
@@ -151,7 +152,8 @@ func TestEnvCreatePropagatesSealFailure(t *testing.T) {
 	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
 	headers := map[string]string{"Authorization": "Bearer " + token}
 
-	rec := performJSONRequest(engine, http.MethodPost, "/api/v1/envs", `{"name":"BROKEN_SECRET","value":"plain-secret"}`, headers, "")
+// 密封只对显式 secret 的变量生效：secret 存储不可用时这类变量必须失败关闭，不能落明文。
+	rec := performJSONRequest(engine, http.MethodPost, "/api/v1/envs", `{"name":"BROKEN_SECRET","value":"plain-secret","secret":true}`, headers, "")
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected seal failure 500, got %d body=%s", rec.Code, rec.Body.String())
 	}

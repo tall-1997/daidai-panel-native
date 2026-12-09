@@ -140,7 +140,9 @@ func TestExecuteSubscriptionPullTracksOperationAndLog(t *testing.T) {
 	}
 
 	var task model.Task
-	if err := database.DB.Where("command = ?", "task op-repo/repo.js").First(&task).Error; err != nil {
+	// 任务命令用 filepath 拼相对路径：Linux/Android 上是 `op-repo/repo.js`，
+	// Windows 上是 `op-repo\repo.js`。断言按当前平台的拼接口径写，别写死正斜杠。
+	if err := database.DB.Where("command = ?", "task "+filepath.Join("op-repo", "repo.js")).First(&task).Error; err != nil {
 		t.Fatalf("query generated task: %v", err)
 	}
 	if task.Status != model.TaskStatusEnabled {

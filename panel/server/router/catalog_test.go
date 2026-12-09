@@ -116,8 +116,8 @@ func TestRouteContractClassifiesEveryServerRoute(t *testing.T) {
 func TestRouteDescriptorsExplicitlyCoverEveryCanonicalRoute(t *testing.T) {
 	descriptors := RouteDescriptors()
 	routes := CanonicalServerRoutes()
-	if len(descriptors) != 509 || len(descriptors) != len(routes) {
-		t.Fatalf("descriptors=%d routes=%d want=509", len(descriptors), len(routes))
+	if len(descriptors) != 543 || len(descriptors) != len(routes) {
+		t.Fatalf("descriptors=%d routes=%d want=543", len(descriptors), len(routes))
 	}
 
 	for _, route := range routes {
@@ -213,8 +213,8 @@ func TestBuildContractDocumentCarriesSourceAndFixtureMetadata(t *testing.T) {
 	if len(document.Fixtures) == 0 || document.Fixtures[0] != "all-enabled-default" {
 		t.Fatalf("fixtures=%v", document.Fixtures)
 	}
-	if len(document.Routes) != 509 {
-		t.Fatalf("routes=%d want=509", len(document.Routes))
+	if len(document.Routes) != 543 {
+		t.Fatalf("routes=%d want=543", len(document.Routes))
 	}
 }
 

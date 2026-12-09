@@ -3,6 +3,7 @@ package handler
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -137,25 +138,41 @@ func (h *SystemHandler) Dashboard(c *gin.Context) {
 	// #158：一次请求的全部读取放进同一个只读事务（同一个 WAL 快照）。删日志可能排进任意两条查询之间：
 	// 落在「读计数表」和「按天现算」之间，被删的行两边都数不到；落在「现算」和「读计数表」之间又会算两次。
 	// 只读事务不升级写锁，不会撞 517。事务里只能用 tx：连接池只有一条连接，再碰 database.DB 会自己等自己。
-	// 下面的查询与改动前逐条相同（顺序、条件一字不改），#153 的口径锁与执行计划护栏照旧成立。
+	// 下面的查询条件与 #153 时一致（v4.0.2 只把同一时间段的几条计数合成一条），#153 的口径锁与执行计划护栏照旧成立。
 	_ = database.DB.Transaction(func(tx *gorm.DB) error {
+		// v4.0.2：同一个时间段的「总数 / 成功 / 失败 / 已终止」合成一条计数（count(CASE …)），
+		// 只顺着 idx_task_logs_created_at_status 扫一遍这段索引，而不是同一段扫 3~4 遍。
+		// 口径与原来逐条 Count 完全相同：total 含 status 为 NULL 与运行中的行，三列只数对应状态。
+		// 30 万条日志时 7 天视图从约 210ms 降到约 70ms（数字见 v4.0.2 任务记录）。
+		type logCountRow struct {
+			Total   int64
+			Success int64
+			Failed  int64
+			Aborted int64
+		}
+		countLogs := func(where string, args ...interface{}) logCountRow {
+			var row logCountRow
+			tx.Model(&model.TaskLog{}).
+				Select("count(*) AS total, count(CASE WHEN status = ? THEN 1 END) AS success, count(CASE WHEN status = ? THEN 1 END) AS failed, count(CASE WHEN status = ? THEN 1 END) AS aborted",
+					model.LogStatusSuccess, model.LogStatusFailed, model.LogStatusAborted).
+				Where(where, args...).
+				Scan(&row)
+			return row
+		}
+
 		tx.Model(&model.Task{}).Count(&taskCount)
 		tx.Model(&model.Task{}).Where("status = ?", model.TaskStatusEnabled).Count(&enabledTasks)
 		tx.Model(&model.Task{}).Where("status = ?", model.TaskStatusRunning).Count(&runningTasks)
 
-		tx.Model(&model.TaskLog{}).Where("created_at >= ?", today).Count(&todayLogs)
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND status = ?", today, model.LogStatusSuccess).Count(&successLogs)
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND status = ?", today, model.LogStatusFailed).Count(&failedLogs)
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND status = ?", today, model.LogStatusAborted).Count(&abortedLogs)
+		todayRow := countLogs("created_at >= ?", today)
+		todayLogs, successLogs, failedLogs, abortedLogs = todayRow.Total, todayRow.Success, todayRow.Failed, todayRow.Aborted
 
 		tx.Model(&model.EnvVar{}).Count(&envCount)
 		tx.Model(&model.Subscription{}).Count(&subCount)
 		tx.Model(&model.Task{}).Where("created_at < ?", today).Count(&prevTaskCount)
 
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ?", yesterday, today).Count(&yesterdayLogs)
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ? AND status = ?", yesterday, today, model.LogStatusSuccess).Count(&yesterdaySuccess)
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ? AND status = ?", yesterday, today, model.LogStatusFailed).Count(&yesterdayFailed)
-		tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ? AND status = ?", yesterday, today, model.LogStatusAborted).Count(&yesterdayAborted)
+		yesterdayRow := countLogs("created_at >= ? AND created_at < ?", yesterday, today)
+		yesterdayLogs, yesterdaySuccess, yesterdayFailed, yesterdayAborted = yesterdayRow.Total, yesterdayRow.Success, yesterdayRow.Failed, yesterdayRow.Aborted
 
 		tx.Preload("Task").Order("created_at DESC").Limit(10).Find(&recentLogs)
 
@@ -188,13 +205,10 @@ func (h *SystemHandler) Dashboard(c *gin.Context) {
 			nextDay := day.Add(24 * time.Hour)
 			date := day.Format("01-02")
 
-			var s, f, a int64
-			tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ? AND status = ?", day, nextDay, model.LogStatusSuccess).Count(&s)
-			tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ? AND status = ?", day, nextDay, model.LogStatusFailed).Count(&f)
-			tx.Model(&model.TaskLog{}).Where("created_at >= ? AND created_at < ? AND status = ?", day, nextDay, model.LogStatusAborted).Count(&a)
+			dayRow := countLogs("created_at >= ? AND created_at < ?", day, nextDay)
 			// 按天的三条折线只加对应的三列；Other 不进折线（与现算时 NULL / 运行中不进任何一桶一致）。
 			gone := archived[day.Format("2006-01-02")]
-			dailyStats = append(dailyStats, DailyStat{Date: date, Success: s + gone.Success, Failed: f + gone.Failed, Aborted: a + gone.Aborted})
+			dailyStats = append(dailyStats, DailyStat{Date: date, Success: dayRow.Success + gone.Success, Failed: dayRow.Failed + gone.Failed, Aborted: dayRow.Aborted + gone.Aborted})
 		}
 		return nil
 	})
@@ -288,6 +302,7 @@ func (h *SystemHandler) Backup(c *gin.Context) {
 		response.InternalError(c, "备份失败: "+err.Error())
 		return
 	}
+	recordAudit(c, service.AuditBackupCreate, "创建备份 "+filepath.Base(filePath))
 	response.Success(c, gin.H{"message": "备份成功", "data": gin.H{"path": filePath}})
 }
 
@@ -310,10 +325,15 @@ func (h *SystemHandler) Restore(c *gin.Context) {
 		return
 	}
 
+	// 操作者要在恢复之前认好：恢复会整库替换，之后按用户名查到的可能是备份里的另一个同名账号（ID 也不一定一样）
+	auditUserID, auditUsername := auditActor(c)
 	if err := service.RestoreBackup(req.Filename, req.Password); err != nil {
 		response.InternalError(c, "恢复失败: "+err.Error())
 		return
 	}
+	// 恢复完才写，这条审计落在恢复后的库里，不会被恢复覆盖掉
+	service.RecordSecurityAudit(auditUserID, auditUsername, service.AuditBackupRestore,
+		"从备份 "+filepath.Base(req.Filename)+" 恢复", middleware.ResolveClientIP(c))
 	response.Success(c, gin.H{"message": "恢复成功"})
 }
 
@@ -327,7 +347,10 @@ func (h *SystemHandler) DeleteBackup(c *gin.Context) {
 		response.BadRequest(c, "文件名不能为空")
 		return
 	}
-	service.DeleteBackup(filename)
+	// 删除失败时响应保持原样，只是不记审计
+	if err := service.DeleteBackup(filename); err == nil {
+		recordAudit(c, service.AuditBackupDelete, "删除备份 "+filepath.Base(filename))
+	}
 	response.Success(c, gin.H{"message": "删除成功"})
 }
 
@@ -353,16 +376,26 @@ func (h *SystemHandler) UploadBackup(c *gin.Context) {
 		return
 	}
 
-	backupDir := filepath.Join(config.C.Data.Dir, "backups")
-	os.MkdirAll(backupDir, 0755)
-	dst := filepath.Join(backupDir, filename)
+	src, err := file.Open()
+	if err != nil {
+		response.InternalError(c, "读取上传文件失败")
+		return
+	}
+	defer src.Close()
 
-	if err := c.SaveUploadedFile(file, dst); err != nil {
+	// 先落成临时文件、校验内容，通过才改名为正式备份；同名已存在时自动改名，响应里返回实际文件名。
+	savedName, err := service.StoreUploadedBackup(src, filename)
+	if err != nil {
+		if errors.Is(err, service.ErrBackupUploadInvalid) {
+			response.BadRequest(c, err.Error())
+			return
+		}
 		response.InternalError(c, "保存文件失败")
 		return
 	}
+	recordAudit(c, service.AuditBackupUpload, "上传备份 "+savedName)
 
-	response.Success(c, gin.H{"message": "上传成功", "data": gin.H{"filename": filename}})
+	response.Success(c, gin.H{"message": "上传成功", "data": gin.H{"filename": savedName}})
 }
 
 func (h *SystemHandler) DownloadBackup(c *gin.Context) {
@@ -405,6 +438,8 @@ func (h *SystemHandler) DownloadBackup(c *gin.Context) {
 		response.BadRequest(c, "备份文件名无效")
 		return
 	}
+	// 文件确认存在、马上开始发送时记审计（备份里有全部变量与密钥，谁下载过要查得到）
+	recordAudit(c, service.AuditBackupDownload, "下载备份 "+baseName)
 
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
 	c.Header("Pragma", "no-cache")
@@ -457,6 +492,15 @@ func (h *SystemHandler) PanelSettings(c *gin.Context) {
 			"panel_service_manager":   panelServiceManager,
 			"panel_service_name":      panelServiceName,
 			"panel_shape_style":       panelShapeStyle,
+			// v4.0 主题工坊的全站默认（design §1.3）。同样是登录页首屏就要用，只能在这个公开接口里下发。
+			// panel_custom_css 因此对未登录访客可见，这一点写在了注册表说明和网页端管理员界面里。
+			"panel_theme_preset":      model.GetRegisteredConfig("panel_theme_preset"),
+			"panel_accent_color":      model.GetRegisteredConfig("panel_accent_color"),
+			"panel_background_effect": model.GetRegisteredConfig("panel_background_effect"),
+			"panel_background_image":  model.GetRegisteredConfig("panel_background_image"),
+			"panel_glass_blur":        model.GetRegisteredConfig("panel_glass_blur"),
+			"panel_density":           model.GetRegisteredConfig("panel_density"),
+			"panel_custom_css":        model.GetRegisteredConfig("panel_custom_css"),
 		},
 	})
 }
@@ -465,9 +509,23 @@ func (h *SystemHandler) CheckUpdate(c *gin.Context) {
 	currentVersion := Version
 
 	release, err := fetchLatestPanelRelease()
+	// rateLimitErr 非空表示 API 被限流、这次的 release 来自网页回退（#177）：只有版本号，没有附件和 digest
+	var rateLimitErr *githubAPIError
 	if err != nil {
-		response.InternalError(c, err.Error())
-		return
+		var apiErr *githubAPIError
+		if !errors.As(err, &apiErr) || !apiErr.RateLimited {
+			response.InternalError(c, err.Error())
+			return
+		}
+		tag, fallbackErr := fetchLatestPanelTagFromWeb()
+		if fallbackErr != nil {
+			// 回退也失败时，报的仍是限流本身（带恢复时间与填 Token 的提示），比回退的报错更有用
+			response.InternalError(c, err.Error())
+			return
+		}
+		rateLimitErr = apiErr
+		// tag 已在 parsePanelReleaseTagFromRedirect 里校验过只含版本号字符，可以直接拼进地址
+		release = &panelReleaseInfo{TagName: tag, HTMLURL: panelReleaseTagPageBase + tag}
 	}
 
 	latestVersion := release.version()
@@ -489,7 +547,14 @@ func (h *SystemHandler) CheckUpdate(c *gin.Context) {
 		updateTarget = buildWatchtowerUpdateTarget(watchtowerCfg)
 	} else {
 		plan, planErr := buildPanelUpdatePlanForRelease(release)
-		if planErr != nil {
+		if rateLimitErr != nil && (planErr != nil || plan.DeploymentType != panelUpdateDeploymentDocker) {
+			// 网页回退拿不到附件 digest：二进制 / Magisk 更新必须先校验更新包，这时不能放行一键更新。
+			// 回退的 release 没有附件，二进制 / Magisk 的方案本来就会构建失败，这里统一换成限流的说法。
+			// 旧 Docker Socket 更新链只拉镜像、不下 Release 附件，不受影响，走下面的原逻辑。
+			autoUpdateSupported = false
+			updateDisabledReason = describePanelUpdateRateLimited(rateLimitErr)
+			updateTarget = gin.H{"deployment_type": detectPanelDeploymentTypeHint()}
+		} else if planErr != nil {
 			autoUpdateSupported = false
 			updateDisabledReason = planErr.Error()
 			// 构建方案失败时也要把「当前是什么部署形态」告诉前端。
@@ -501,20 +566,29 @@ func (h *SystemHandler) CheckUpdate(c *gin.Context) {
 		}
 	}
 
-	response.Success(c, gin.H{
-		"data": gin.H{
-			"current":                currentVersion,
-			"latest":                 latestVersion,
-			"has_update":             hasUpdate,
-			"release_name":           release.Name,
-			"release_url":            release.HTMLURL,
-			"release_notes":          release.Body,
-			"published_at":           release.PublishedAt,
-			"auto_update_supported":  autoUpdateSupported,
-			"update_disabled_reason": updateDisabledReason,
-			"update_target":          updateTarget,
-		},
-	})
+	data := gin.H{
+		"current":                currentVersion,
+		"latest":                 latestVersion,
+		"has_update":             hasUpdate,
+		"release_name":           release.Name,
+		"release_url":            release.HTMLURL,
+		"release_notes":          release.Body,
+		"published_at":           release.PublishedAt,
+		"auto_update_supported":  autoUpdateSupported,
+		"update_disabled_reason": updateDisabledReason,
+		"update_target":          updateTarget,
+	}
+	if rateLimitErr != nil {
+		// 只在网页回退时才多出这两个字段（APP 也调本接口，已有字段语义一律不变）。
+		// rate_limited_reset_at 是 RFC3339；GitHub 没给恢复时间时为空串。
+		data["rate_limited"] = true
+		resetAt := ""
+		if !rateLimitErr.ResetAt.IsZero() {
+			resetAt = rateLimitErr.ResetAt.Format(time.RFC3339)
+		}
+		data["rate_limited_reset_at"] = resetAt
+	}
+	response.Success(c, gin.H{"data": data})
 }
 
 func (h *SystemHandler) UpdatePanel(c *gin.Context) {
@@ -538,6 +612,7 @@ func (h *SystemHandler) UpdatePanel(c *gin.Context) {
 			response.BadRequest(c, snapshot.Error)
 			return
 		}
+		recordAudit(c, service.AuditSystemUpdate, "触发面板更新（Watchtower）")
 		response.Success(c, gin.H{
 			"message": "已触发 Watchtower 检查更新",
 			"data":    snapshot,
@@ -545,6 +620,8 @@ func (h *SystemHandler) UpdatePanel(c *gin.Context) {
 		return
 	}
 
+	// 先记审计再起更新协程：二进制 / Magisk 更新完会退出进程，放到后面可能来不及写
+	recordAudit(c, service.AuditSystemUpdate, "触发面板更新")
 	go executePanelUpdate(plan)
 
 	response.Success(c, gin.H{
@@ -576,6 +653,7 @@ func SetPanelExitRequester(fn func(code int)) {
 // 一次正常重启就变成了永久停机，而此时 Web 已经没了，用户在面板上没有任何自救手段。
 // 「停止」是另一个接口（StopPanel），两者共用退出逻辑但绝不共用停止开关。
 func (h *SystemHandler) Restart(c *gin.Context) {
+	recordAudit(c, service.AuditSystemRestart, "重启面板")
 	response.Success(c, gin.H{"message": "面板将在 2 秒后重启"})
 
 	go func() {
@@ -607,6 +685,7 @@ func (h *SystemHandler) StopPanel(c *gin.Context) {
 		response.InternalError(c, "写入停止开关失败："+err.Error())
 		return
 	}
+	recordAudit(c, service.AuditSystemStop, "停止面板服务")
 
 	response.Success(c, gin.H{"message": "面板将在 2 秒后停止；重启手机也不会自动启动，恢复请到模块管理器点动作按钮"})
 
@@ -802,6 +881,8 @@ func (h *SystemHandler) SaveConfigScript(c *gin.Context) {
 		response.InternalError(c, "保存配置文件失败")
 		return
 	}
+	// 只记「改过」，不记内容：config.sh 里常放口令、令牌
+	recordAudit(c, service.AuditConfigScriptUpdate, "保存 config.sh")
 	response.Success(c, gin.H{"message": "配置文件已保存"})
 }
 
@@ -817,26 +898,37 @@ func (h *SystemHandler) RegisterRoutes(r *gin.RouterGroup) {
 		sys.GET("/stats", middleware.OpenAPIAccess("system"), middleware.RequireRole("viewer"), h.Stats)
 		// 侧栏角标计数：只做 COUNT、按角色裁剪、不打外网，专为高频轮询设计（见 system_badges.go）
 		sys.GET("/badges", middleware.OpenAPIAccess("system"), middleware.RequireRole("viewer"), h.Badges)
+		// 「需要关注」清单（v4.0，见 system_attention.go）。与 badges 同样按角色裁剪；
+		// 不挂 OpenAPIAccess：这是给网页仪表板与铃铛轮询的，应用令牌没有落点，RequireRole 会直接 403。
+		sys.GET("/attention", middleware.RequireRole("viewer"), h.Attention)
+		// 「需要关注」标记已读（#186，v4.0.3）。与 GET 同样不挂 OpenAPIAccess：已读按登录用户记录，应用令牌没有对应的人。
+		sys.POST("/attention/read", middleware.RequireRole("viewer"), h.AttentionRead)
 		sys.GET("/version", middleware.OpenAPIAccess("system"), middleware.RequireRole("viewer"), h.Version)
 		sys.GET("/check-update", middleware.OpenAPIAccess("system"), middleware.RequireRole("viewer"), h.CheckUpdate)
 		sys.GET("/health-check", middleware.RequireRole("viewer"), h.HealthCheck)
 		sys.POST("/health-check", middleware.RequireRole("viewer"), h.RunHealthCheck)
 		sys.GET("/update-status", middleware.RequireAdmin(), h.UpdateStatus)
 		sys.POST("/update", middleware.RequireAdmin(), h.UpdatePanel)
+		// 上传更新包（#189）：只给二进制部署，handler 里还要验证密码（开了 2FA 还要验证码）并核对 Release 校验值。
+		sys.POST("/update/upload", middleware.RequireAdmin(), h.UploadPanelUpdate)
 		sys.POST("/restart", middleware.RequireAdmin(), h.Restart)
 		// 停止面板服务：仅 Magisk 模块版可用，handler 内部再做一次运行态与外壳版本门控。
 		// 不挂 OpenAPIAccess —— 这是「让面板彻底消失」的操作，只允许登录管理员本人执行。
 		sys.POST("/stop", middleware.RequireAdmin(), h.StopPanel)
 		sys.GET("/panel-log", middleware.RequireUserToken(), middleware.RequireAdmin(), h.PanelLog)
+		// 备份 scope 的应用令牌只放行「创建 / 列出 / 下载 / 看恢复进度」这类不改变面板现状的操作。
+		// 上传、恢复、删除会覆盖或销毁数据（上传 + 恢复 = 用任意内容替换整个面板），只允许管理员账号本人：
+		// RequireAdmin 要求 role 恰好是 admin，应用令牌的 role 是 app:...，直接 403。
 		sys.POST("/backup", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.Backup)
-		sys.POST("/backup/upload", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.UploadBackup)
+		sys.POST("/backup/upload", middleware.RequireAdmin(), h.UploadBackup)
 		sys.GET("/backups", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.BackupList)
 		sys.GET("/backup/download", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.DownloadBackup)
 		sys.GET("/backup/download/:filename", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.DownloadBackup)
 		sys.GET("/restore/progress", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.RestoreProgress)
-		sys.POST("/restore", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.Restore)
-		sys.DELETE("/backup", middleware.OpenAPIAccess("backup"), middleware.RequireRole("admin"), h.DeleteBackup)
-		sys.GET("/config-script", middleware.RequireRole("admin"), h.GetConfigScript)
-		sys.PUT("/config-script", middleware.RequireRole("admin"), h.SaveConfigScript)
+		sys.POST("/restore", middleware.RequireAdmin(), h.Restore)
+		sys.DELETE("/backup", middleware.RequireAdmin(), h.DeleteBackup)
+		// config.sh 里的变量会注入每个任务的运行环境（能改 PATH 之类），同样只给管理员账号本人。
+		sys.GET("/config-script", middleware.RequireAdmin(), h.GetConfigScript)
+		sys.PUT("/config-script", middleware.RequireAdmin(), h.SaveConfigScript)
 	}
 }

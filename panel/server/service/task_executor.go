@@ -146,6 +146,15 @@ func (e *TaskExecutor) ResolveExecutionDelay(req *ExecutionRequest) time.Duratio
 
 	randomDelay := resolveTaskRandomDelaySeconds(req.Task, plan)
 	if randomDelay <= 0 {
+		// #193：now / conc / desi 会跳过延迟。本来配置了延迟却被跳过时记一行面板日志，
+		// 方便用户对照「为什么没错峰」；本来就没有延迟的不记。
+		if plan.SkipRandomDelay {
+			probe := *plan
+			probe.SkipRandomDelay = false
+			if resolveTaskRandomDelaySeconds(req.Task, &probe) > 0 {
+				log.Printf("task %d: random delay skipped (mode=%s)", req.TaskID, plan.Mode)
+			}
+		}
 		return 0
 	}
 	return time.Duration(rand.Intn(randomDelay)+1) * time.Second
@@ -209,17 +218,16 @@ func (e *TaskExecutor) OnTaskExecuting(req *ExecutionRequest) error {
 		"last_run_at": now,
 	})
 
+	// 每种模式都建实时日志（#190）：conc 以前不建，运行中看不到输出、执行记录也是空的，只能去日志文件里翻。
+	// conc 各账号的输出由 runConcurrentCommand 的 appendLine 加锁串行写入，每行带 [变量名#序号] 前缀，不会交错。
 	logID := fmt.Sprintf("%d_%d", task.ID, now.UnixNano())
-	var tinyLog *TinyLog
-	if !plan.SuppressLiveOutput {
-		tinyLog, err = GetTinyLogManager().Create(logID)
-		if err != nil {
-			// 准备失败，这次执行不会再有 runTask 来结算：窗口必须在这里关掉。
-			e.closePreparedRun(req)
-			return fmt.Errorf("failed to create log: %w", err)
-		}
-		req.LogID = logID
+	tinyLog, err := GetTinyLogManager().Create(logID)
+	if err != nil {
+		// 准备失败，这次执行不会再有 runTask 来结算：窗口必须在这里关掉。
+		e.closePreparedRun(req)
+		return fmt.Errorf("failed to create log: %w", err)
 	}
+	req.LogID = logID
 
 	relLogPath := GetRelativeLogPathForTask(task)
 	runningStatus := model.LogStatusRunning
@@ -858,7 +866,9 @@ func (e *TaskExecutor) revokeUnsettledScriptTokens() int {
 	for _, token := range tokens {
 		RevokeScriptToken(token)
 	}
-	return len(tokens)
+	// #187：按账号拆分（conc / desi）时每个账号进程另有一枚派生令牌，平时进程一结束就吊销；
+	// 关停截止时还在跑的进程等不到那一句了，这里一并吊销。
+	return len(tokens) + revokeAllAccountScopedScriptTokens()
 }
 
 func (e *TaskExecutor) Wait(timeout time.Duration) bool {
@@ -947,6 +957,13 @@ func (e *TaskExecutor) runTask(req *ExecutionRequest, taskLog *model.TaskLog, ti
 	if envErr != nil {
 		log.Printf("prepare task runtime env failed: %v", envErr)
 	}
+	// 任务标识（#176）：「后台进程」页靠它认出进程属于哪个任务。放在构建完之后写，
+	// 所以不受「可用环境变量」范围裁剪，用户建了同名变量也会被面板值覆盖；
+	// DAIDAI_ 前缀在前置脚本回传的保护名单里，前置脚本 export 也改不掉它。
+	if envVars == nil {
+		envVars = make(map[string]string)
+	}
+	envVars[TaskIDEnvKey] = strconv.FormatUint(uint64(task.ID), 10)
 	// 记到执行窗口上：面板关停时这次执行要是卡住、等不到下面结算里的吊销，ShutdownSchedulerV2 在截止时据它吊销。
 	e.attachRunScriptToken(run, scriptToken)
 
@@ -1468,6 +1485,11 @@ var panelMetaLinePrefixes = []string{
 	// #159 修复 A：主命令结束后清理了留在进程组里的后台进程（leftoverProcessCleanupNotice）。
 	// 成功的任务最容易出现这一行，不登记就会挤进成功通知那 30 行的日志摘录。
 	"[已结束残留的后台进程：",
+	// #187：conc / desi 模式开跑前打的账号说明行（taskAccountModeNotice）。
+	// conc 那行由 runConcurrentCommand 的 appendLine 打出，没有 [EnvName#N] 前缀，行首就是「[按账号并发]」；
+	// 每次 conc / desi 任务都会有这一行，成功的任务也一样，不登记就会挤进成功通知的日志摘录。
+	"[按账号并发]",
+	"[指定账号]",
 }
 
 func isPanelMetaLine(line string) bool {
@@ -1641,6 +1663,11 @@ func normalizeTaskFailureLines(output string) []string {
 		// 只丢这一种：别的面板行（例如「[脚本进程被信号终止：…]」）对失败诊断有用，失败摘要刻意不整体套 isPanelMetaLine。
 		// 成功摘要本来就靠 isPanelMetaLine 滤掉它，在这里先丢不改变成功摘要的结果。
 		if strings.HasPrefix(line, "[已结束残留的后台进程：") {
+			continue
+		}
+		// #187：conc / desi 开跑前打的账号说明行（taskAccountModeNotice）同理丢掉：
+		// 脚本没输出就失败时它是唯一一行，会被当成失败摘要；只有一行错误时它又会成为通用摘要的「上下文」。
+		if strings.HasPrefix(line, "[按账号并发]") || strings.HasPrefix(line, "[指定账号]") {
 			continue
 		}
 		if line == "Traceback (most recent call last):" {
@@ -1978,14 +2005,6 @@ func RecordAutoInstalledDepForPythonVersion(depType, name, installLog, pythonVer
 		Log:           installLog,
 	}
 	database.DB.Create(&dep)
-}
-
-func buildEnvSlice(envVars map[string]string) []string {
-	env := os.Environ()
-	for k, v := range envVars {
-		env = append(env, k+"="+v)
-	}
-	return env
 }
 
 func parseTaskExtensions(raw string) map[string]bool {

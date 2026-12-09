@@ -1,8 +1,20 @@
-import { computed, ref } from 'vue'
-import { configApi, type SystemConfigMap } from '@/api/system'
+import { computed, onScopeDispose, ref } from 'vue'
+import {
+  configApi,
+  securitySwitchApi,
+  type SecuritySwitchState,
+  type SecuritySwitchUpdate,
+  type SystemConfigMap
+} from '@/api/system'
 import { ElMessage } from 'element-plus'
-import { applyPanelAppearance, type PanelAppearanceSettings } from '@/utils/panelAppearance'
+import {
+  applyPanelAppearance,
+  getSiteAppearance,
+  THEME_SITE_CHANGE_EVENT,
+  type PanelAppearanceSettings
+} from '@/utils/panelAppearance'
 import type { PanelShapeStyle } from '@/utils/panelSettings'
+import { useThemeStore } from '@/stores/theme'
 import type { SettingsConfigForm } from './types'
 import {
   buildConfigDraftWrites,
@@ -14,7 +26,7 @@ import {
   type ParsedSystemConfigItem
 } from './systemConfigSchema'
 
-const logBackgroundImageMaxBytes = 10 * 1024 * 1024
+export const logBackgroundImageMaxBytes = 10 * 1024 * 1024
 const logBackgroundImageTargetDataUrlBytes = 1600 * 1024
 const logBackgroundImageMaxDimensions = [1920, 1600, 1280, 1024, 900, 768, 640]
 const logBackgroundImageQualities = [0.82, 0.72, 0.62, 0.52, 0.42, 0.34, 0.28]
@@ -49,7 +61,10 @@ function canvasToDataURL(canvas: HTMLCanvasElement, mimeType: string, quality: n
   return dataUrl
 }
 
-async function compressLogBackgroundImage(file: File) {
+// 日志背景图与 v4.0 的页面背景图（panel_background_image）共用这一套压缩与大小限制（design §1.3）。
+// 导出给「面板外观」卡（components/SystemConfigCard.vue）与主题工坊（components/ThemeStudio.vue）的背景图上传复用，
+// 不在那边另抄一份
+export async function compressLogBackgroundImage(file: File) {
   const originalDataUrl = await readFileAsDataURL(file)
   if (getTextBytes(originalDataUrl) <= logBackgroundImageTargetDataUrlBytes) {
     return { dataUrl: originalDataUrl, compressed: false }
@@ -90,13 +105,17 @@ async function compressLogBackgroundImage(file: File) {
 }
 
 /**
- * 「MCP 服务」卡片（components/McpConfigCard.vue）的两个开关，
- * 对应服务端注册项 mcp_enabled / mcp_allow_mutations，默认都关。
- * 并进 configForm 之后，这两个键按差集规则自动从兜底区（ExtraConfigCard）消失。
+ * 「MCP 服务」卡片（components/McpConfigCard.vue）的三个开关，
+ * 对应服务端注册项 mcp_enabled / mcp_allow_mutations / mcp_allow_exec（v4.0.4 新增执行档），默认都关。
+ * 并进 configForm 之后，这几个键按差集规则自动从兜底区（ExtraConfigCard）消失。
+ *
+ * v4.0.4 起它们是「安全开关」：不再走 saveConfigKeys（通用配置接口改它们会被 400），
+ * 只能经 saveSecuritySwitches → PUT /system/security-switches 保存，打开时要验证密码。
  */
 export interface McpConfigFields {
   mcp_enabled: boolean
   mcp_allow_mutations: boolean
+  mcp_allow_exec: boolean
 }
 
 /**
@@ -132,9 +151,11 @@ export function useSettingsConfig() {
     random_delay_extensions: '',
     auto_install_deps: true,
     console_timeout_minutes: 30,
+    console_enabled: false,
     dependency_install_timeout_minutes: 20,
     detect_silent_exit: true,
     cleanup_leftover_processes: true,
+    skip_missed_schedules: true,
     auto_add_cron: true,
     auto_del_cron: true,
     default_cron_rule: '',
@@ -148,6 +169,7 @@ export function useSettingsConfig() {
     proxy_url: '',
     update_image_mirror: '',
     binary_update_proxy: '',
+    github_token: '',
     auto_update_enabled: false,
     trusted_proxy_cidrs: '',
     captcha_enabled: false,
@@ -160,7 +182,10 @@ export function useSettingsConfig() {
     editor_background_color: '',
     log_background_color: '',
     log_background_image: '',
-    panel_shape_style: 'square',
+    // v4.0 起服务端默认是 theme（跟随主题），旧库升级时也会被一次性迁移成 theme
+    panel_shape_style: 'theme',
+    panel_background_effect: 'theme',
+    panel_background_image: '',
     backup_schedule_enabled: false,
     backup_schedule_frequency: 'daily',
     backup_schedule_time: '03:00',
@@ -173,6 +198,7 @@ export function useSettingsConfig() {
     max_app_sessions: 1,
     mcp_enabled: false,
     mcp_allow_mutations: false,
+    mcp_allow_exec: false,
     wecom_trigger_enabled: false,
     wecom_trigger_allow_run: false
   })
@@ -270,10 +296,14 @@ export function useSettingsConfig() {
         random_delay_extensions: readConfigString(cfgs, 'random_delay_extensions', ''),
         auto_install_deps: readConfigBool(cfgs, 'auto_install_deps', true),
         console_timeout_minutes: readConfigNumber(cfgs, 'console_timeout_minutes', 30),
+        // v4.0.4 安全开关，默认关；读不到（老服务端没有这个键）时也按关显示
+        console_enabled: readConfigBool(cfgs, 'console_enabled', false),
         dependency_install_timeout_minutes: readConfigNumber(cfgs, 'dependency_install_timeout_minutes', 20),
         detect_silent_exit: readConfigBool(cfgs, 'detect_silent_exit', true),
         // 兜底值与服务端注册默认值一致（开），读不到时不会把它误显示成关
         cleanup_leftover_processes: readConfigBool(cfgs, 'cleanup_leftover_processes', true),
+        // v4.0.6（#191）：兜底值同样与服务端注册默认值一致（开），老服务端没有这个键时也按开显示
+        skip_missed_schedules: readConfigBool(cfgs, 'skip_missed_schedules', true),
         auto_add_cron: readConfigBool(cfgs, 'auto_add_cron', true),
         auto_del_cron: readConfigBool(cfgs, 'auto_del_cron', true),
         default_cron_rule: readConfigString(cfgs, 'default_cron_rule', ''),
@@ -287,6 +317,7 @@ export function useSettingsConfig() {
         proxy_url: readConfigString(cfgs, 'proxy_url', ''),
         update_image_mirror: readConfigString(cfgs, 'update_image_mirror', ''),
         binary_update_proxy: readConfigString(cfgs, 'binary_update_proxy', ''),
+        github_token: readConfigString(cfgs, 'github_token', ''),
         auto_update_enabled: readConfigBool(cfgs, 'auto_update_enabled', false),
         trusted_proxy_cidrs: readConfigString(cfgs, 'trusted_proxy_cidrs', ''),
         captcha_enabled: readConfigBool(cfgs, 'captcha_enabled', false),
@@ -301,7 +332,9 @@ export function useSettingsConfig() {
         log_background_image: readConfigString(cfgs, 'log_background_image', ''),
         // 按字符串原样读：认不出的历史值要留在下拉里给用户看到（见 resolveConfigOptions），
         // 应用到页面时由 normalizePanelShape 忽略，不会被拍回直角
-        panel_shape_style: readConfigString(cfgs, 'panel_shape_style', 'square') as PanelShapeStyle,
+        panel_shape_style: readConfigString(cfgs, 'panel_shape_style', 'theme') as PanelShapeStyle,
+        panel_background_effect: readConfigString(cfgs, 'panel_background_effect', 'theme'),
+        panel_background_image: readConfigString(cfgs, 'panel_background_image', ''),
         backup_schedule_enabled: readConfigBool(cfgs, 'backup_schedule_enabled', false),
         backup_schedule_frequency: readConfigString(cfgs, 'backup_schedule_frequency', 'daily'),
         backup_schedule_time: readConfigString(cfgs, 'backup_schedule_time', '03:00'),
@@ -314,6 +347,7 @@ export function useSettingsConfig() {
         max_app_sessions: readConfigNumber(cfgs, 'max_app_sessions', 1),
         mcp_enabled: readConfigBool(cfgs, 'mcp_enabled', false),
         mcp_allow_mutations: readConfigBool(cfgs, 'mcp_allow_mutations', false),
+        mcp_allow_exec: readConfigBool(cfgs, 'mcp_allow_exec', false),
         wecom_trigger_enabled: readConfigBool(cfgs, 'wecom_trigger_enabled', false),
         wecom_trigger_allow_run: readConfigBool(cfgs, 'wecom_trigger_allow_run', false)
       }
@@ -392,18 +426,65 @@ export function useSettingsConfig() {
       const val = (configForm.value as any)[key]
       next[key] = typeof val === 'boolean' ? (val ? 'true' : 'false') : String(val ?? '')
     }
-    if (await submitConfigs(next)) {
+    const saved = await submitConfigs(next)
+    if (saved) {
       applyPanelAppearance(appearanceSnapshot())
     }
+    return saved
   }
 
   // 界面圆角随本卡保存：保存成功后 submitConfigs 已把新值记进 rawConfigs，
   // saveConfigKeys 重跑 applyPanelAppearance 时快照里就是刚保存的圆角，当场生效、不用刷新
-  function handleSaveSystemConfig() {
-    void saveConfigKeys([
+  async function handleSaveSystemConfig() {
+    // 选择「图片」背景效果但未上传背景图时拦截，避免保存后变成空白背景
+    if (
+      configForm.value.panel_background_effect === 'image' &&
+      !configForm.value.panel_background_image.trim()
+    ) {
+      ElMessage.warning('页面背景效果选择「背景图」时，请先上传页面背景图片')
+      return
+    }
+    const saved = await saveConfigKeys([
       'panel_title', 'timezone', 'panel_icon', 'editor_background_color', 'log_background_color', 'log_background_image',
-      'panel_shape_style'
+      'panel_shape_style', 'panel_background_effect', 'panel_background_image'
     ])
+    if (saved) {
+      // v4.0：圆角、背景效果、背景图同时是主题引擎的全站值，交给 theme store 更新首屏快照并当场重画背景。
+      // 取的是 rawConfigs 里刚保存成功的值（不是表单），与 appearanceSnapshot 同一口径
+      useThemeStore().applySiteSettings({
+        panel_shape_style: readConfigString(rawConfigs.value, 'panel_shape_style', '') as PanelShapeStyle,
+        panel_background_effect: readConfigString(rawConfigs.value, 'panel_background_effect', ''),
+        panel_background_image: readConfigString(rawConfigs.value, 'panel_background_image', '')
+      })
+    }
+  }
+
+  // 主题工坊「设为全站默认」修改全站外观后，同步刷新设置页表单与比对基准，
+  // 防止设置页里残留旧值、用户再点「保存配置」时把主题工坊刚保存的新值覆盖回去
+  function syncAppearanceFromSite() {
+    const site = getSiteAppearance()
+    configForm.value.panel_shape_style = site.shape
+    configForm.value.panel_background_effect = site.background
+    configForm.value.panel_background_image = site.backgroundImage
+    if (configsLoaded.value) {
+      const updates: Record<string, string> = {
+        panel_shape_style: site.shape,
+        panel_background_effect: site.background,
+        panel_background_image: site.backgroundImage
+      }
+      for (const [key, value] of Object.entries(updates)) {
+        const entry = rawConfigs.value[key]
+        if (entry) entry.value = value
+        else rawConfigs.value[key] = { value }
+      }
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener(THEME_SITE_CHANGE_EVENT, syncAppearanceFromSite)
+    onScopeDispose(() => {
+      window.removeEventListener(THEME_SITE_CHANGE_EVENT, syncAppearanceFromSite)
+    })
   }
 
   function handleSaveAlertConfig() {
@@ -474,12 +555,12 @@ export function useSettingsConfig() {
       'max_concurrent_tasks', 'log_retention_days',
       'max_log_content_size', 'random_delay', 'random_delay_extensions', 'auto_install_deps',
       'console_timeout_minutes', 'dependency_install_timeout_minutes', 'detect_silent_exit',
-      'cleanup_leftover_processes'
+      'cleanup_leftover_processes', 'skip_missed_schedules'
     ])
   }
 
   function handleSaveProxy() {
-    void saveConfigKeys(['proxy_url', 'update_image_mirror', 'binary_update_proxy', 'auto_update_enabled', 'trusted_proxy_cidrs'])
+    void saveConfigKeys(['proxy_url', 'update_image_mirror', 'binary_update_proxy', 'github_token', 'auto_update_enabled', 'trusted_proxy_cidrs'])
   }
 
   function handleSaveCaptcha() {
@@ -490,8 +571,24 @@ export function useSettingsConfig() {
     void saveConfigKeys(['max_web_sessions', 'max_app_sessions'])
   }
 
-  function handleSaveMcpConfig() {
-    void saveConfigKeys(['mcp_enabled', 'mcp_allow_mutations'])
+  // v4.0.4 安全开关（MCP 三项 + 系统命令行）的唯一保存出口。
+  // 调用方（MCP 卡、任务运行卡）自己处理报错：打开时走验证框，框里要按错误码决定补验证码还是清空输入，
+  // 所以这里失败直接把异常抛出去，不在这里弹提示，免得同一个错误弹两次。
+  async function saveSecuritySwitches(payload: SecuritySwitchUpdate): Promise<SecuritySwitchState> {
+    const res = await securitySwitchApi.update(payload)
+    const state = res.data
+    // 以服务端返回的最终状态为准：关父开关时子开关会被服务端一并关掉，前端不自己推算
+    const keys: (keyof SecuritySwitchState)[] = ['mcp_enabled', 'mcp_allow_mutations', 'mcp_allow_exec', 'console_enabled']
+    for (const key of keys) {
+      if (typeof state?.[key] !== 'boolean') continue
+      configForm.value[key] = state[key]
+      // 比较基准同步更新，免得兜底区或别的保存按钮拿着旧值当基准
+      const value = state[key] ? 'true' : 'false'
+      const entry = rawConfigs.value[key]
+      if (entry) entry.value = value
+      else rawConfigs.value[key] = { value }
+    }
+    return state
   }
 
   function handleSaveWecomTriggerConfig() {
@@ -547,7 +644,7 @@ export function useSettingsConfig() {
     handleSaveProxy,
     handleSaveCaptcha,
     handleSaveSessionConfig,
-    handleSaveMcpConfig,
+    saveSecuritySwitches,
     handleSaveWecomTriggerConfig,
     handleSaveBackupSchedule
   }

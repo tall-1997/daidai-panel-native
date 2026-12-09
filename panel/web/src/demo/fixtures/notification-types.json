@@ -735,6 +735,27 @@
           "label": "加签秘钥 (可选)",
           "widget": "input",
           "placeholder": "安全设置中的签名校验秘钥"
+        },
+        {
+          "key": "msg_type",
+          "label": "消息类型",
+          "widget": "select",
+          "placeholder": "富文本标题会加粗；卡片标题显示在彩色标题栏里",
+          "default": "text",
+          "options": [
+            {
+              "value": "text",
+              "label": "文本"
+            },
+            {
+              "value": "post",
+              "label": "富文本"
+            },
+            {
+              "value": "interactive",
+              "label": "卡片"
+            }
+          ]
         }
       ]
     },
@@ -877,9 +898,9 @@
         },
         {
           "key": "qq",
-          "label": "QQ 号/群号 (可选)",
+          "label": "QQ 群号（群发必填）",
           "widget": "input",
-          "placeholder": "留空则按 Qmsg 端默认配置发送"
+          "placeholder": "群发时填群号，需先在 Qmsg 控制台添加并绑定该群；私聊发给 Key 绑定的 QQ"
         }
       ]
     },

@@ -58,6 +58,11 @@ var capabilityRouteDefinitions = []CapabilityRoute{
 	{http.MethodPost, "/android-runtime/uninstall", CapabilityRuntimeMutation},
 	{http.MethodPost, "/notifications/send", CapabilityNotificationDispatch},
 	{http.MethodPost, "/notifications/:id/test", CapabilityNotificationDispatch},
+	// 「后台进程」页（上游 #176）：本机面板与桌面版共用同一份进程枚举与终止实现，
+	// 进程列表走 /proc 读取、终止走进程组信号，在 Android 上同样可用，因此按「任务执行」域声明，
+	// 不留在 planned。
+	{http.MethodGet, "/system/processes", CapabilityTaskExecution},
+	{http.MethodPost, "/system/processes/kill", CapabilityTaskExecution},
 }
 
 var extensionRouteDescriptors = map[string]RouteDescriptor{

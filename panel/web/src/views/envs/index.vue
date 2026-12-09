@@ -13,7 +13,7 @@ import DdMoreMenu from '@/components/ui/DdMoreMenu.vue'
 import type { SplitButtonItem } from '@/components/ui/DdSplitButton.vue'
 // ArrowDown 不在 main.ts 的全局图标表里，要单独引；模板里以 <Lock /> 这类标签写的图标（Lock / Unlock / View / Hide / Check …）走全局注册。
 // 其余几个是给 el-button 的 :icon 传组件对象用的（移动端纯图标按钮与批量栏），显式局部引入，不依赖 main.ts 的全局表。
-import { ArrowDown, CircleCheck, CircleClose, Close, Delete, Download, Edit, Folder, Plus } from '@element-plus/icons-vue'
+import { ArrowDown, CircleCheck, CircleClose, Close, Delete, Download, Edit, Folder, Plus, Refresh } from '@element-plus/icons-vue'
 import { maskEnvValue, shouldMaskEnvValue, type EnvValueMaskMode } from '@/utils/envSecret'
 import { scrollListToTop } from '@/utils/scrollToTop'
 import {
@@ -465,6 +465,22 @@ async function loadNames() {
     nameOptions.value = Array.isArray(res.data) ? res.data : []
   } catch {
     // ignore
+  }
+}
+
+// 「刷新」按钮（#174）：别处（APP、脚本、另一个标签页）改了变量后，不用整页刷新就能看到。
+// 按当前筛选、当前页重拉列表，同时重拉分组与变量名选项；筛选条件和分页一概不动。
+// 勾选与临时揭示由 loadData 自己清（与翻页、改筛选同一口径）。
+// 请求中按钮转圈并拦住连点；loadData 自带序号闸，就算漏过一次也只会以最新那次为准。
+const refreshing = ref(false)
+async function handleRefresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    // 三个函数各自吞掉了错误（列表失败会弹「加载环境变量失败」），这里不会被某一个卡住
+    await Promise.all([loadData(), loadGroups(), loadNames()])
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -1233,7 +1249,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
            - 导出的下拉菜单（Shell / JS / Python 预览与导入）：手机上「导出」直接下载 JSON；
            - 遮蔽模式切换：沿用本机存的那一档（与同一浏览器的桌面端共用，默认「自动」），每行的小眼睛照样能临时揭示。
          外面包一层 .env-mobile-toolbar 只为挂入场动画：两支来回切换时外层不重建，动画不会在每次勾选时重放。 -->
-    <div v-if="isMobile" class="env-mobile-toolbar">
+    <div v-if="isMobile" class="env-mobile-toolbar dd-rise" style="--dd-i: 0">
       <!-- 批量栏：全选 → 批量按钮（图标 + 短文字）→ 取消放最后；不显示「已选 N 项」，勾了几张卡一眼就能数。
            横向滑动、隐藏滚动条（dd-scroll-row），7 颗按钮在窄屏上放不下时左右划。
            按钮形态沿用桌面批量区：禁用 = danger plain、删除 = 实心 danger，两者之间隔着改名 / 分组两个中性按钮。 -->
@@ -1256,6 +1272,15 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
         >
           <template #prefix><el-icon><Search /></el-icon></template>
         </el-input>
+        <!-- 刷新（#174）：与导出、新建同款 32×32 纯图标按钮，排在最前，按「查看 → 导出 → 新建」的轻重顺序 -->
+        <el-button
+          class="dd-icon-only-btn"
+          :icon="Refresh"
+          :loading="refreshing"
+          aria-label="刷新"
+          title="刷新"
+          @click="handleRefresh"
+        />
         <el-button
           class="dd-icon-only-btn"
           :icon="Download"
@@ -1273,7 +1298,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
         />
       </div>
     </div>
-    <div v-else class="toolbar">
+    <div v-else class="toolbar dd-rise" style="--dd-i: 0">
       <!-- 左槽是恒在的容器（flex:1 + 固定高度下限），内部的「筛选区」与「批量区」两支【都常驻 DOM】，
            叠放在同一个 1×1 网格格子里，只用 visibility 切换显示：勾一下就让批量按钮就地显形，
            筛选控件同一帧立即隐藏（transition 只列了 opacity，visibility 是即时生效的，
@@ -1368,6 +1393,17 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
         </div>
       </div>
       <div class="toolbar__right">
+        <!-- 刷新（#174）：桌面也用 32×32 纯图标按钮（title / aria-label 写明「刷新」），不用带字的按钮。
+             右区每宽一点左槽就窄一点：带字按钮约 +84px，1280 宽 + 展开侧栏时左槽会掉到换行阈值 ~726px 以下，
+             筛选区被挤成两行（账见下方 .toolbar__search 的注释）；纯图标只占 32 + 10(gap) = 42px，左槽仍有约 763px。 -->
+        <el-button
+          class="dd-icon-only-btn"
+          :icon="Refresh"
+          :loading="refreshing"
+          aria-label="刷新"
+          title="刷新"
+          @click="handleRefresh"
+        />
         <!-- 原来是一个「…」更多下拉：主体只能展开菜单，最常用的导出永远要点两次，
              按钮上也看不出这里能干什么。改成真正的 Split Button：
              主体「导出」直接下载 JSON（默认/往返格式），其余格式与导入留在菜单里。 -->
@@ -1386,7 +1422,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
     </div>
 
     <div v-if="isMobile" class="env-mobile-scroll">
-      <div class="dd-mobile-list env-mobile-list">
+      <div class="dd-mobile-list env-mobile-list dd-rise" style="--dd-i: 1">
         <div
           v-for="row in filteredEnvList"
           :key="row.id"
@@ -1396,9 +1432,8 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
             'env-card--disabled': !row.enabled
           }"
         >
-          <!-- 首行：拖拽手柄 → 复选框 → 状态灯 → 变量名 →「重要」标签 → 分组 / 置顶小标签 → 右上角「···」。
-               手机上不再有「只看这个变量名」的放大镜：变量名筛选在移动端整体不提供（见移动端工具栏的注释），
-               留着它，点一下就会造出一个手机上看不见、也关不掉的变量名筛选。桌面表格那颗照旧。 -->
+          <!-- 首行：拖拽手柄 → 复选框 → 状态灯 → 变量名 →「重要」标签 → 右上角「···」。
+               分组 / 置顶标签移至首行下方的独立次行，避免长变量名把标签区压成几像素的空胶囊碎片。 -->
           <div class="dd-mobile-card__head">
             <button
               v-if="sortableEnabled"
@@ -1425,39 +1460,38 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
                  同挂 .env-name 是为了沿用等宽字体、主题色与禁用卡的降档规则；字号由卡片作用域里的覆盖交还给 16px。
                  单行省略，:title 挂全名。 -->
             <span class="env-name dd-mobile-card__name" :title="row.name">{{ row.name }}</span>
-            <!-- 「重要」标签（APP #16）刻意放在下面的标签组【外面】、紧跟变量名：标签组 flex-basis 是 0，
-                 变量名一长它就被挤成 0 宽、整组裁掉；置顶还有左缘橙条兜底，「重要」没有别的视觉通道，
-                 所以它自己 flex-shrink:0 常驻，宁可让变量名早一点出省略号。 -->
+            <!-- 「重要」标签（APP #16）常驻首行紧跟变量名，确保无需扫读次行即可识别高危删除提醒 -->
             <span v-if="row.important" class="important-chip" title="重要变量：删除时会再确认一次">
               <el-icon><Lock /></el-icon>
               重要
             </span>
-            <!-- 没有分组时什么都不显示（不再写灰字「未分组」）；置顶除了这枚标签，卡片左缘还有橙色色条。 -->
-            <div
-              v-if="row.groups.length > 0 || isTopPinned(row)"
-              class="dd-mobile-card__head-tags env-card__tags"
-            >
-              <span
-                v-for="group in row.groups"
-                :key="group"
-                class="group-pill"
-                :style="getGroupBadgeStyle(group)"
-                :title="group"
-              >
-                <span class="group-dot" />
-                <span class="group-pill__text">{{ group }}</span>
-              </span>
-              <span v-if="isTopPinned(row)" class="pinned-chip">
-                <el-icon><Top /></el-icon>
-                置顶
-              </span>
-            </div>
             <!-- 「···」菜单与桌面操作列的 ▾ 同一份 buildEnvActionItems / onEnvAction：复制同名变量、置顶 / 取消置顶、标为重要 / 取消重要、删除 -->
             <DdMoreMenu
               :items="buildEnvActionItems(row)"
               :aria-label="`${row.name} 的更多操作`"
               @command="(key: string) => onEnvAction(key, row)"
             />
+          </div>
+
+          <!-- 标题下方次行：分组与置顶标签，允许自然换行，保证每枚标签完整显示、绝不露出残缺空皮 -->
+          <div
+            v-if="row.groups.length > 0 || isTopPinned(row)"
+            class="env-card__tags"
+          >
+            <span
+              v-for="group in row.groups"
+              :key="group"
+              class="group-pill"
+              :style="getGroupBadgeStyle(group)"
+              :title="group"
+            >
+              <span class="group-dot" />
+              <span class="group-pill__text">{{ group }}</span>
+            </span>
+            <span v-if="isTopPinned(row)" class="pinned-chip">
+              <el-icon><Top /></el-icon>
+              置顶
+            </span>
           </div>
 
           <!-- 字段区：标签与值横排，先「备注」再「值」。「更新时间」在卡片上不再显示（桌面表格仍有这一列）。 -->
@@ -1542,7 +1576,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
       </el-empty>
     </div>
 
-    <div v-else class="table-card">
+    <div v-else class="table-card dd-spot dd-rise" style="--dd-i: 1">
       <el-table
         ref="tableRef"
         :data="filteredEnvList"
@@ -1565,7 +1599,8 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
                           浏览器实测 1280×900、侧栏展开：230 时既置顶又重要的行变量名只剩约 29px、可见 2 个字符，
                           加宽 66px 后与只置顶的行看到的字符数相当（约 11 个）。
              不补回来的话名称的可见宽度会净减同样多，长变量名的省略号会提前出现。 -->
-        <el-table-column prop="name" label="名称" min-width="296">
+        <!-- v4.0.1 略微精简弹性列最小宽度，避免 1440px 展开侧栏时总最小宽超过可视区出现多余横滚 -->
+        <el-table-column prop="name" label="名称" min-width="240">
           <template #default="{ row }">
             <div class="env-name-wrap">
               <!-- 状态圆点：独立的「状态」列已删除，启用/禁用状态改由这枚圆点表达
@@ -1628,7 +1663,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
              为它把列加宽 22px 的话，宽屏下 EP 会按四个弹性列的 min-width 比例重新分剩余宽度，名称 / 备注 / 分组三列都跟着变，不值得。
              表头多了模式切换：cell padding 24 +「值」13 + gap 8 + 触发按钮
              （锁 14 + EP 给图标后文字的 6 + 4 字 × 12 + 箭头前 2 + 箭头 12 + padding 2×2 = 86）≈ 131px，也装得下。 -->
-        <el-table-column prop="value" label="值" min-width="280">
+        <el-table-column prop="value" label="值" min-width="220">
           <template #header>
             <div class="env-value-header">
               <span>值</span>
@@ -1690,12 +1725,12 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
             </div>
           </template>
         </el-table-column>
-        <el-table-column prop="remarks" label="备注" min-width="180">
+        <el-table-column prop="remarks" label="备注" min-width="140">
           <template #default="{ row }">
             <span class="env-remarks-text" :title="row.remarks || ''">{{ row.remarks || '-' }}</span>
           </template>
         </el-table-column>
-        <el-table-column prop="group" label="分组" min-width="180" align="center">
+        <el-table-column prop="group" label="分组" min-width="140" align="center">
           <template #default="{ row }">
             <div v-if="row.groups.length > 0" class="group-pill-list group-pill-list--table">
               <span
@@ -1719,7 +1754,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
         <!-- 原来这里是一整列「状态」（92px：switch + 启用/禁用文字），已删除：
              状态由名称列前的圆点表达、切换由操作列的「启用 / 禁用」按钮执行，一处状态一处开关。
              筛选口径不变，仍由工具栏的 .status-tabs（全部 / 已启用 / 已禁用）承担。 -->
-        <el-table-column label="更新时间" width="168" align="center">
+        <el-table-column label="更新时间" width="156" align="center">
           <template #default="{ row }">
             <span class="time-text">{{ formatDateTime(row.updated_at) }}</span>
           </template>
@@ -1729,23 +1764,9 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
              改成 Split Button：主体是最常用且可逆的「编辑」，其余收进菜单，
              删除标红并用分隔线隔开，置顶/取消置顶靠 visible 互斥。
 
-             列宽 172（v3.2.0 从 110 重算，与定时任务页取同一个值）：
-             EP 的 .el-table .cell 是 padding:0 12px + overflow:hidden，可用内容宽 = 172 - 24 = 148px。
-             这一格现在是两个元素：左边 Split Button（编辑 ▾），右边外置的「禁用 / 启用」普通按钮。
-             实测口径（size="small"，浏览器量出来的，不是估的）：
-               主体 = 中文字数 × 12（字宽）+ 22（EP small 的 padding 5px 11px）+ 2（边框）
-               caret = 32，且【不受 size 影响】：EP 的 el-dropdown 根节点只挂 `el-dropdown` + `is-disabled`，
-                 不带 size 修饰类，`.el-dropdown--small .el-dropdown__caret-button{width:24px}` 根本匹配不上。
-                 ⚠️ 本文件旧注释按那条规则算成 24px，是错的（会系统性偏小约 14px），此处一并订正 ——
-                 别再照 24px 把列宽收窄回去。
-               el-button-group 组内相邻按钮还有 -1px 的负边距
-             「编辑」= 2×12+22+2 = 48 → 48+32-1 = 79px；「禁用」/「启用」同为 2 字 = 48px；
-             中间 gap 4px（.action-btns 已把 EP 的 `.el-button + .el-button` 外边距清零，间距只由 gap 决定，
-             不会两份叠加）。合计 79 + 4 + 48 = 131px，148 - 131 = 17px 余量。
-             按钮组一旦超出可用宽，.cell 就会变成可滚动容器，点右边的按钮时整行会被滚偏且不复位。
-
+             列宽 168（可用内容宽 144px，按钮组实测 131px，仍有 13px 余量）。
              fixed="right"：与定时任务页一致，窄窗口横向滚动时操作列常驻可见。 -->
-        <el-table-column label="操作" width="172" fixed="right" align="center">
+        <el-table-column label="操作" width="168" fixed="right" align="center">
           <template #default="{ row }">
             <div class="action-btns">
               <DdSplitButton
@@ -1952,6 +1973,11 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
     gap: 10px;
     // 与左区第一行对齐的另一半：撑到同样的 39px，内部 center 让 32px 的按钮落在同一条中线上
     min-height: 39px;
+
+    // 清零 EP 默认相邻按钮 12px 左外边距，防止与 gap 叠加拉宽右区、挤压左槽换行
+    :deep(.el-button + .el-button) {
+      margin-left: 0;
+    }
   }
 
   // 三个输入控件：定宽 → 可伸缩。
@@ -2020,7 +2046,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 
   &.active {
     background: var(--el-bg-color);
-    color: var(--el-color-primary);
+    color: var(--dd-accent-ink);
     border-color: var(--el-border-color-lighter);
     font-weight: 600;
   }
@@ -2040,6 +2066,11 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   // 不补这个下限它就贴在网格行顶端、中心线只有 16px，勾选后整排批量按钮会比右侧按钮高 3.5px。
   // 39px 本来就是左槽的 min-height，补上不会改变左槽高度，高度不变式照旧成立。
   min-height: 39px;
+
+  // 清零 EP 默认相邻按钮 12px 左外边距，防止 6 颗批量按钮叠出双倍间距在 1280~1440px 永久撑成双行
+  :deep(.el-button + .el-button) {
+    margin-left: 0;
+  }
 }
 
 // 勾选数：纯文字级提示，用次级色，不跟旁边那排实体按钮抢视觉重量
@@ -2124,23 +2155,8 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 }
 
 /* ---- Table internals ---- */
-:deep(.el-table) {
-  // 边框统一走令牌，明暗自动适配（原写死浅灰会在暗色串色）
-  --el-table-border-color: var(--el-border-color-lighter);
-
-  .el-table__header-wrapper th {
-    border-bottom: 1px solid var(--el-border-color-light);
-  }
-
-  .el-table__row td {
-    border-bottom: 1px solid var(--el-border-color-lighter);
-  }
-
-  .el-table__cell {
-    padding: 12px 0;
-  }
-}
-
+// 表线颜色与常规行高统一交由全局 global.scss + _switches.scss 的密度变量控制，
+// 不在页面局部写死 --el-table-border-color 与 12px 单元格内边距，释放 v4.0 密度切换能力。
 :deep(.env-table--compact .el-table__cell) {
   padding-top: 8px;
   padding-bottom: 8px;
@@ -2264,17 +2280,15 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   font-size: 16px;
 }
 
-// 名称右侧的分组 / 置顶小标签组（与 .dd-mobile-card__head-tags 同挂，这里只改两处）：
-//   - 名称优先：flex-basis 取 0，只分名称用剩的宽度。全局那条是 0 1 auto，会和名称按各自内容宽等比例一起缩，
-//     分组一多，变量名就被砍得只剩几个字；变量名才是认卡片的依据，分组是次要信息。
-//   - 放不下的整枚隐藏：flex-wrap + 定高 20px + overflow:hidden，挤不下的标签整枚换到第二行、被高度裁掉，
-//     不会出现半截标签，也不会把首行撑高；只剩第一枚都放不下时，靠 .group-pill 基态的 max-width:100% 收成带省略号的短标签。
-//   不做「+N」计数：它本身也要占宽，而且点开看全部分组有编辑弹窗。
+// 标题下方的分组 / 置顶标签独立次行：允许自然换行、不锁死 20px 高度，
+// 避免在首行被长变量名挤成 5~15px 的空胶囊碎片，保证每枚标签完整展示。
 .env-card__tags {
-  flex: 1 1 0;
+  display: flex;
   flex-wrap: wrap;
-  align-content: flex-start;
-  height: 20px;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  min-width: 0;
 }
 
 // 分组标签在卡片里收成 el-tag size="small" 的尺寸（20px 高、左右 7px、字重 500），与其它页卡片首行的状态标签同一规格。
@@ -2359,7 +2373,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 .env-mobile-drag-handle:active {
   cursor: grabbing;
   background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary);
+  color: var(--dd-accent-ink);
   border-color: var(--el-color-primary-light-7);
 }
 
@@ -2375,8 +2389,8 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 
 // 置顶移动卡（特有元素）：只保留置顶语义的橙色左缘标识，不再叠加环境光阴影
 .env-card--pinned {
-  border-color: rgba(245, 166, 35, 0.28);
-  box-shadow: inset 4px 0 0 #f5a623;
+  border-color: color-mix(in srgb, var(--dd-warn) 28%, transparent);
+  box-shadow: inset 4px 0 0 var(--dd-warn);
 }
 
 /* ---- Cell Styles ---- */
@@ -2431,7 +2445,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   flex: 0 1 auto;
   font-family: var(--dd-font-mono);
   font-size: 13px;
-  color: var(--el-color-primary);
+  color: var(--dd-accent-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2471,19 +2485,20 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   font-weight: 700;
 }
 
+// 置顶标签：v4.0 起改读警告色令牌（浅底 + 墨色字），跟着主题明暗走，不再是一枚固定的金色贴纸
 .pinned-chip {
-  color: #8a4b00;
-  background: #ffd66b;
-  border: 1px solid rgba(196, 118, 0, 0.28);
+  color: var(--dd-warn-ink);
+  background: color-mix(in srgb, var(--dd-warn) 15%, var(--dd-surface-solid));
+  border: 1px solid color-mix(in srgb, var(--dd-warn) 30%, transparent);
 }
 
-// 重要标签（APP #16）：紫色是语义识别色（同置顶金色，design-system §1 硬规则 1 允许写死），
-// 本页别处没用过紫色。和置顶一样明暗两态不变（一枚浅色贴纸）：字 #6d28d9 压浅紫底约 6:1，过 AA。
+// 重要标签（APP #16）：紫色是语义识别色，主题令牌里没有紫色，所以只保留色相 #8b5cf6，
+// 底色 / 字色按墨色同一公式和主题的表面色、正文色混合，明暗两面自动成立。
 // 颜色之外还有锁图标 +「重要」两个字，不只靠颜色传达状态。
 .important-chip {
-  color: #6d28d9;
-  background: #ede9fe;
-  border: 1px solid rgba(139, 92, 246, 0.35);
+  color: color-mix(in srgb, #8b5cf6 55%, var(--dd-text));
+  background: color-mix(in srgb, #8b5cf6 14%, var(--dd-surface-solid));
+  border: 1px solid color-mix(in srgb, #8b5cf6 35%, transparent);
 }
 
 .env-value-text,
@@ -2549,7 +2564,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 
   // 类名刻意不叫 is-plain：那是 EP 给 plain 按钮的状态类，.el-button.is-plain 会改掉 hover / focus 时的边框与底色
   &.is-unmasked {
-    color: var(--el-color-warning);
+    color: var(--dd-warn-ink);
   }
 }
 
@@ -2571,7 +2586,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   flex-shrink: 0;
   // 图标 14px，和第一行 20px 行高垂直居中
   margin-top: 3px;
-  color: var(--el-color-primary);
+  color: var(--dd-accent-ink);
   // 不是当前项也要占位，三项的文字才能左对齐
   visibility: hidden;
 }
@@ -2593,7 +2608,7 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 }
 
 .env-mask-option.is-active .env-mask-option__label {
-  color: var(--el-color-primary);
+  color: var(--dd-accent-ink);
   font-weight: 600;
 }
 
@@ -2623,6 +2638,14 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   color: hsl(var(--group-hue) 55% 32%);
   background: hsl(var(--group-hue) 85% 96%);
   border: 1px solid hsl(var(--group-hue) 72% 78% / 0.7);
+}
+
+// 暗色模式覆写：高明度浅底在深色表格上刺眼串色，改为高明度字色 + 低明度半透底 + 柔和边框，
+// 与紧邻的 .important-chip / .pinned-chip 视觉融合。注意：scoped 里直接写 html.dark，禁止 :global(html.dark)（会被 SFC 编译器丢弃后半段）。
+html.dark .group-pill {
+  color: hsl(var(--group-hue) 78% 78%);
+  background: hsl(var(--group-hue) 45% 22% / 0.55);
+  border-color: hsl(var(--group-hue) 55% 58% / 0.32);
 }
 
 .group-pill-list {
@@ -2660,6 +2683,10 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
   border-radius: 2px;
   background: hsl(var(--group-hue) 72% 48%);
   flex-shrink: 0;
+}
+
+html.dark .group-dot {
+  background: hsl(var(--group-hue) 78% 64%);
 }
 
 // 环境变量状态灯：名称前的 8×8 圆点，绿 = 已启用 / 红 = 已禁用（桌面表格与移动卡片同用）。
@@ -2776,11 +2803,11 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 // 同时它仍然【输给】EP 的行 hover（`.el-table__body tr.hover-row > td.el-table__cell` = 0,3,2），
 // 所以置顶行悬停仍会正常变成 hover 底色，与改动前一致。
 :deep(.el-table .env-row-pinned > td) {
-  background: color-mix(in srgb, #ffd66b 12%, var(--el-table-tr-bg-color));
+  background: color-mix(in srgb, var(--dd-warn) 10%, var(--el-table-tr-bg-color));
 }
 
 :deep(.env-row-pinned > td:first-child) {
-  box-shadow: inset 4px 0 0 #f5a623;
+  box-shadow: inset 4px 0 0 var(--dd-warn);
 }
 
 /* ---- Export Dialog ---- */
@@ -2848,33 +2875,8 @@ function handleStatusFilter(value: '' | 'enabled' | 'disabled') {
 }
 
 // ===== 入场动画 =====
-// 与定时任务页/执行日志页/订阅页统一：只对卡片级容器（工具条 / 表格卡 / 移动列表）做克制的淡入上移 + 轻微错落；
-// 不给表格每一行或每张移动卡做 stagger；骨架屏/桌面空态（.env-desktop-state）不参与入场，避免与其自身加载/空态冲突。
-// 时长走令牌，prefers-reduced-motion 时令牌自动降为 1ms 即等效关闭。
-@keyframes dd-envs-rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(12px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-// 移动端工具栏挂在外层 .env-mobile-toolbar 上：批量栏与搜索栏在它里面 v-if 切换，外层不重建，动画只在进页时跑一次
-.toolbar,
-.env-mobile-toolbar,
-.table-card,
-.dd-mobile-list {
-  animation: dd-envs-rise-in var(--dd-motion-page) var(--dd-ease-decelerate) both;
-}
-
-// 轻微错落：工具条先入，表格卡/移动列表略晚
-.table-card,
-.dd-mobile-list {
-  animation-delay: 60ms;
-}
+// v4.0 起改用全局 .dd-rise（styles/motion.scss，受动效档位控制）：模板里给工具条 / 表格卡 / 移动列表挂类，
+// 内联 --dd-i 控制错落（工具条 0、表格卡 / 移动列表 1）。不给表格每一行或每张移动卡做 stagger。
 </style>
 
 <style lang="scss">

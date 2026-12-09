@@ -63,8 +63,9 @@ func TestCreateUpsertsOnNameAndRemarks(t *testing.T) {
 	if secondID == firstID {
 		t.Fatalf("expected distinct id for second insert, got firstID=%d == secondID=%d", firstID, secondID)
 	}
-	if got, _ := secondData["value"].(string); got != service.RedactedEnvSecretValue {
-		t.Fatalf("expected second row value redacted, got %q", got)
+	// 上游契约：未标记 secret 的普通变量明文回显（本机版只在显式 secret 时遮蔽）。
+	if got, _ := secondData["value"].(string); got != "456" {
+		t.Fatalf("expected second row plaintext value, got %q", got)
 	}
 
 	var rowCount int64
@@ -158,11 +159,12 @@ func TestUpdateAcceptsEnabledAndValueInSingleRequest(t *testing.T) {
 	if err := database.DB.First(&reloaded, env.ID).Error; err != nil {
 		t.Fatalf("reload env: %v", err)
 	}
-	if reloaded.Value != "" || !reloaded.Secret || reloaded.Sealed == "" {
-		t.Fatalf("expected value to be sealed after update, got %+v", reloaded)
+	// 上游契约：未标记 secret 的变量按明文存 value 列（不是密文）。
+	if reloaded.Value != "off" || reloaded.Secret || reloaded.Sealed != "" {
+		t.Fatalf("expected plaintext value stored for non-secret update, got %+v", reloaded)
 	}
 	if got := service.OpenEnvVarValue(nil, &reloaded); got != "off" {
-		t.Fatalf("expected decrypted value off, got %q", got)
+		t.Fatalf("expected stored value off, got %q", got)
 	}
 	if reloaded.Enabled {
 		t.Fatalf("expected enabled=false, got true")
@@ -292,11 +294,12 @@ func TestImportMergeMatchesOnNameAndRemarks(t *testing.T) {
 	if err := database.DB.First(&reloaded, existing.ID).Error; err != nil {
 		t.Fatalf("reload existing: %v", err)
 	}
-	if reloaded.Value != "" || !reloaded.Secret || reloaded.Sealed == "" {
-		t.Fatalf("expected merged value sealed, got %+v", reloaded)
+	// 上游契约：未标记 secret 的变量合并后按明文存。
+	if reloaded.Value != "new" || reloaded.Secret || reloaded.Sealed != "" {
+		t.Fatalf("expected plaintext merged value, got %+v", reloaded)
 	}
 	if got := service.OpenEnvVarValue(nil, &reloaded); got != "new" {
-		t.Fatalf("expected decrypted merged value new, got %q", got)
+		t.Fatalf("expected merged value new, got %q", got)
 	}
 	if !reloaded.Enabled {
 		t.Fatalf("expected enabled flipped to true on merge, got false")

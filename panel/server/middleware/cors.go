@@ -282,8 +282,9 @@ func CORS() gin.HandlerFunc {
 
 	return cors.New(cors.Config{
 		AllowOriginWithContextFunc: func(c *gin.Context, origin string) bool {
-			// 仅放行“无 Origin 头”的请求；显式 Origin: null（沙箱 iframe / file:// / data:）
-			// 在 AllowCredentials 下可被任意隔离上下文利用，必须走严格校验。
+			// 空 Origin 放行：脚本、APP 等非浏览器客户端本来就不带 Origin。
+			// 不再放行 "null"：沙箱 iframe、data:/file: 页面发出的请求都是这个值，
+			// 放行它等于让任意页面借沙箱绕过来源校验、带着凭据跨域读接口。
 			if origin == "" {
 				return true
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -30,6 +31,8 @@ import (
 //  3. run-code 没有任何审计留痕。
 //
 // 这里把这三条补齐：admin-only、单条命令有超时上限、每次启动都写面板日志。
+// v4.0.4 再加两条：总开关 console_enabled（默认关，开启要验证密码，见 security_switches.go），
+// 以及安全审计里记完整命令。
 
 const (
 	// defaultConsoleTimeout 是 console_timeout_minutes 读不出来时的兜底值，与注册默认值保持一致。
@@ -67,8 +70,6 @@ type ConsoleHandler struct {
 	// order 记录 runs 的插入顺序，淘汰时从最老的一头开始找。
 	// 不复用 ScriptHandler 的注册表：那边没有条数上限，语义也不同（脚本调试 vs 系统命令）。
 	order []string
-	// seq 用来给 run_id 兜底去重：毫秒时间戳在连点两下时可能撞车。
-	seq uint64
 }
 
 func NewConsoleHandler() *ConsoleHandler {
@@ -233,8 +234,8 @@ func (h *ConsoleHandler) storeConsoleRun(run *debugRun) string {
 
 	h.pruneConsoleRunsLocked()
 
-	h.seq++
-	runID := fmt.Sprintf("console_%d_%d", time.Now().UnixMilli(), h.seq)
+	// 随机 run_id（见 newDebugRunID）：以前是「毫秒时间戳 + 自增序号」，可以按时间猜出来。
+	runID := newDebugRunID("console")
 	h.runs[runID] = run
 	h.order = append(h.order, runID)
 	return runID
@@ -280,6 +281,8 @@ func (h *ConsoleHandler) Meta(c *gin.Context) {
 	}
 
 	response.Success(c, gin.H{
+		// enabled 是 console_enabled 总开关（v4.0.4）；关着时前端显示未开启说明，不能输入运行。
+		"enabled":            model.GetRegisteredConfigBool(model.ConsoleEnabledConfigKey),
 		"available":          available,
 		"unavailable_reason": unavailableReason,
 		"shell":              "bash",
@@ -297,7 +300,16 @@ func consoleWorkDir() string {
 	return config.C.Data.ScriptsDir
 }
 
+// consoleDisabledMessage 是总开关关着时 POST /run 的 403 文案（v4.0.4）。
+const consoleDisabledMessage = "系统命令行未开启，请到「系统设置 → 任务运行」开启（需要验证密码）"
+
 func (h *ConsoleHandler) Run(c *gin.Context) {
+	// 每次请求现读总开关：关掉立即生效。查看日志 / 停止 / 清除不受开关影响（关开关时已经把在跑的都停了）。
+	if !model.GetRegisteredConfigBool(model.ConsoleEnabledConfigKey) {
+		c.JSON(http.StatusForbidden, gin.H{"error": consoleDisabledMessage, "code": "console_disabled"})
+		return
+	}
+
 	var req struct {
 		Command string `json:"command"`
 	}
@@ -369,8 +381,10 @@ func (h *ConsoleHandler) Run(c *gin.Context) {
 	// 审计留痕：谁、什么时候、执行了什么命令。刻意只写面板日志，不写 task_logs
 	// ——那张表只装真正执行过的定时任务记录，往里塞会顶掉「最近一次日志」并污染耗时统计。
 	operator := consoleOperator(c)
-	log.Printf("[系统命令行] 用户 %s 执行命令（run_id=%s, 超时=%d 分钟）: %s",
+	log.Printf("[系统命令行] 用户 %s 执行命令（run_id=%s, 超时=%d 分钟，完整命令见安全审计）: %s",
 		operator, runID, int(timeout/time.Minute), truncateConsoleCommandForLog(command))
+	// 安全审计（设置页可查）：命令已经起来了才记，记完整命令（v4.0.4 去掉了 200 字符截断）
+	recordAudit(c, service.AuditConsoleRun, command)
 
 	startTime := time.Now()
 
@@ -507,4 +521,8 @@ func (h *ConsoleHandler) RegisterRoutes(r *gin.RouterGroup) {
 		console.PUT("/run/:run_id/stop", h.Stop)
 		console.DELETE("/run/:run_id", h.Clear)
 	}
+
+	// 四个安全开关（v4.0.4，见 security_switches.go）。RequireUserToken：应用令牌、脚本令牌的角色不是 admin，
+	// RequireAdmin 本来就进不来，这里再显式挡一层；只有登录的管理员本人能开关。
+	r.PUT("/system/security-switches", middleware.JWTAuth(), middleware.RequireUserToken(), middleware.RequireAdmin(), h.UpdateSecuritySwitches)
 }

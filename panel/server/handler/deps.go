@@ -280,6 +280,11 @@ func (h *DepsHandler) Create(c *gin.Context) {
 		if strings.ContainsAny(name, ";|&`$(){}") {
 			continue
 		}
+		// 以 - 开头的名字会被 pip / npm / apk / apt 当成选项（如 --index-url、--registry 换掉安装源），
+		// 与上面的非法字符同口径直接跳过，不建记录、不安装。
+		if strings.HasPrefix(name, "-") {
+			continue
+		}
 
 		for _, pythonVersion := range pythonVersions {
 			// Android 原生依赖兼容清单 + 配额预检：不支持的包在登记记录之前就拦下，
