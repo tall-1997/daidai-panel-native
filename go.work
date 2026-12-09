@@ -1,3 +1,10 @@
 go 1.26.0
 
+// Go 1.26 让 net/url 默认拒绝 host 里带多余冒号的地址（比如不带方括号的 IPv6:端口
+// http://240e:3b0::1:7890），老用户配置里这样写的代理 / Webhook 地址会解析失败、静默失效。
+// 这里保持 Go 1.25 及以前的宽松解析。
+// 必须同时写在 go.work 和 panel/server/go.mod 里：工作区模式下 go.work 的 godebug 覆盖模块级设置，
+// 只在 go.mod 写的话 `go test ./...`（CI 在 panel/server 目录里跑）仍会走严格解析。
+godebug urlstrictcolons=0
+
 use ./panel/server
