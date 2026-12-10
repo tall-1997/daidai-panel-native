@@ -97,6 +97,10 @@ class LocalPanelHttpServer(
             "/api/auth/check-init" -> method == Method.GET
             "/api/auth/init", "/api/auth/login", "/api/auth/refresh" -> method == Method.POST
             "/api/auth/captcha-config" -> method == Method.GET
+            // 通行密钥登录本来就发生在「还没登录」时，必须免登录进入 handler；
+            // 本机版在 handler 里统一回 501 passkey_unsupported。若留在这条后面，
+            // 未登录请求会先被拦成 401「登录态已失效」，客户端会误以为需要重新登录。
+            "/api/auth/passkey/login/begin", "/api/auth/passkey/login/finish" -> method == Method.POST
             else -> false
         }
 
