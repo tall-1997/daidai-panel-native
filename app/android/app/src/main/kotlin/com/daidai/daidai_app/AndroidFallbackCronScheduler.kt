@@ -39,7 +39,10 @@ internal class AndroidFallbackCronScheduler(private val store: LocalPanelStore) 
 
     private fun tickSafely() {
         try {
-            val now = ZonedDateTime.now()
+            // 用面板时区算「现在」，不能写 ZonedDateTime.now()（那是设备系统时区）：
+            // 管理员把面板时区设成 Asia/Tokyo 之后，cron 表达式里的 0 6 * * * 要按东京时间触发，
+            // 和脚本里 TZ 看到的本地时间保持一致。
+            val now = store.panelNow()
             if (!tickGate.claimSecond(now.toEpochSecond())) return
             val unprocessedMinutes = tickGate.claimUnprocessedMinutes(now.toEpochSecond() / 60)
             if (tickGate.claimMaintenanceMinute(now.toEpochSecond() / 60)) {
@@ -124,7 +127,7 @@ internal class AndroidFallbackCronScheduler(private val store: LocalPanelStore) 
         val scheduledMinute = now.toEpochSecond() / 60
         if (started.get()) runCatching {
             ticker.schedule({
-                if (ZonedDateTime.now().toEpochSecond() / 60 == scheduledMinute) runBackupAsync(now)
+                if (store.panelNow().toEpochSecond() / 60 == scheduledMinute) runBackupAsync(now)
             }, 10, TimeUnit.SECONDS)
         }
     }
@@ -234,11 +237,14 @@ internal object CronExpression {
     }
 
     
-    fun nextRunTimes(expression: String, count: Int = 5, from: ZonedDateTime = ZonedDateTime.now()): List<ZonedDateTime> {
+    fun nextRunTimes(expression: String, count: Int = 5, from: ZonedDateTime? = null): List<ZonedDateTime> {
         if (count <= 0 || !isValid(expression)) return emptyList()
+        // 默认起点必须用面板时区：任务表单展示的「下次执行」要和真正触发时的时区一致，
+        // 否则设了面板时区后，页面上算出来的时刻和实际触发时刻对不上。显式传 from（含时区）时按调用方的算。
+        val base = from ?: store.panelNow()
         val fields = expression.trim().split(Regex("\\s+"))
         val sixField = fields.size == 6
-        var cursor = from.withNano(0).plusSeconds(1)
+        var cursor = base.withNano(0).plusSeconds(1)
         if (!sixField && cursor.second != 0) {
             cursor = cursor.plusMinutes(1).withSecond(0)
         }

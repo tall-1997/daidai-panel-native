@@ -463,6 +463,33 @@ class LocalPanelFallbackContractTest {
         assertEquals("callback must not receive the interrupt", null, thrown)
     }
 
+    // 环境变量 secret：Kotlin 面板此前完全没有这个字段（表里没列），而 Go 面板与网页端
+    // 都按「显式 secret 才遮蔽」工作，同一份数据在两端看到的不一样。
+    // 这里锁住三件事：遮蔽串与 Go 一致、遮蔽值回传不覆盖真值、导出给真值。
+
+    @Test
+    fun `redacted env marker matches the go panel`() {
+        // 必须与 panel/server/service/env_secret.go 的 RedactedEnvSecretValue 逐字相同
+        assertEquals("********", LocalPanelStore.REDACTED_ENV_SECRET)
+    }
+
+    @Test
+    fun `secret env values are redacted and plain values are not`() {
+        // 走生产实现 LocalPanelStore.envResponseValue
+        assertEquals("********", LocalPanelStore.envResponseValue("super-secret-value", secret = true))
+        assertEquals("plain-value", LocalPanelStore.envResponseValue("plain-value", secret = false))
+        // 空值标记 secret 时同样只回遮蔽串
+        assertEquals("********", LocalPanelStore.envResponseValue("", secret = true))
+    }
+
+    @Test
+    fun `returning the redacted placeholder never overwrites the stored value`() {
+        // 前端编辑弹窗原样回传 ******** 时不能写库，否则真值被覆盖成一串星号
+        assertFalse(LocalPanelStore.shouldWriteEnvValue(LocalPanelStore.REDACTED_ENV_SECRET))
+        // 正常值照常写入；空串也是合法的新值
+        assertTrue(LocalPanelStore.shouldWriteEnvValue("new-value"))
+        assertTrue(LocalPanelStore.shouldWriteEnvValue(""))
+    }
     @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))

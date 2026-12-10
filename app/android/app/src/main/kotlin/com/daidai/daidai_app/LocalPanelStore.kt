@@ -96,9 +96,28 @@ class LocalPanelStore(
     )
 
     companion object {
-        const val SCHEMA_VERSION = 20
+        const val SCHEMA_VERSION = 21
         /** 面板时区配置键，与 AndroidLinuxRuntime.PANEL_TIMEZONE_KEY 同值。 */
         const val PANEL_TIMEZONE_KEY = AndroidLinuxRuntime.PANEL_TIMEZONE_KEY
+
+        /** 敏感环境变量在响应里的遮蔽串，与 Go 面板 service.RedactedEnvSecretValue 保持一致。 */
+        const val REDACTED_ENV_SECRET = "********"
+
+        /**
+         * 环境变量在 API 响应里该显示什么值。
+         *
+         * 只有显式标记 secret 的行才遮蔽（与 Go 面板同一契约）：普通变量必须回明文，
+         * 否则网页/App 的编辑页看不到自己填的值。
+         */
+        internal fun envResponseValue(rawValue: String, secret: Boolean): String =
+            if (secret) REDACTED_ENV_SECRET else rawValue
+
+        /**
+         * 更新环境变量时，请求里的 value 是否应该写库。
+         *
+         * 前端拿到的是遮蔽串，原样回传时必须跳过，否则会把真值覆盖成一串星号。
+         */
+        internal fun shouldWriteEnvValue(rawValue: String): Boolean = rawValue != REDACTED_ENV_SECRET
         private const val RAW_LOG_TICKET_TTL_SECONDS = 120
         internal val LOCAL_USERS_CREATE_SQL = """CREATE TABLE local_users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -584,6 +603,7 @@ class LocalPanelStore(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 value TEXT NOT NULL DEFAULT '',
+                secret INTEGER NOT NULL DEFAULT 0,
                 remarks TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 groups_json TEXT NOT NULL DEFAULT '[]',
@@ -683,6 +703,11 @@ class LocalPanelStore(
             migrateIdentitySessions(db)
         }
         if (oldVersion < 20) createTwoFactorTable(db)
+        if (oldVersion < 21) {
+            // 环境变量「敏感值」标记：与 Go 面板的 envs.secret 同一契约。
+            // 老数据一律按普通变量处理（DEFAULT 0），不追溯改变任何已有行的可见性。
+            addColumnIfMissing(db, "envs", "secret", "INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, declaration: String) {
@@ -1788,7 +1813,9 @@ rejectIfUserCannotMutate(session)?.let { return it }
                 if (!includeDisabled && cursor.int("enabled") == 0) continue
                 try {
                     sendChannel(cursor.string("type"), JSONObject(cursor.string("config")), title, content); sent++
-                    val today = java.time.LocalDate.now().toString()
+                    // 「今日发送数」按面板时区换日：否则面板时区与设备时区不同时，
+                    // 统计会在错误的时刻归零/累加，和仪表盘其它计数对不上。
+                    val today = java.time.LocalDate.now(panelZone()).toString()
                     writableDatabase.execSQL("UPDATE notification_channels SET today_send_count=CASE WHEN today_send_date=? THEN today_send_count+1 ELSE 1 END,today_send_date=? WHERE id=?", arrayOf<Any?>(today, today, id))
                     if (isTest) writableDatabase.execSQL("UPDATE notification_channels SET last_test_at=?,last_test_status='success' WHERE id=?", arrayOf<Any?>(Instant.now().toString(), id))
                 } catch (e: Exception) {
@@ -2404,6 +2431,12 @@ rejectIfUserCannotMutate(session)?.let { return it }
         appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
     }.getOrNull() ?: "android-local"
 
+    /** 面板当前时刻（按面板时区配置，未配置则跟随设备）。cron 调度与仪表盘都用它。 */
+    internal fun panelNow(): java.time.ZonedDateTime = AndroidLinuxRuntime.panelNow(appContext)
+
+    /** 面板时区。 */
+    internal fun panelZone(): java.time.ZoneId = AndroidLinuxRuntime.panelZone(appContext)
+
     fun serveBackup(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
 rejectIfUserBelowRole(session, "admin")?.let { return it }
                 val uri = normalizeApiPath(session.uri)
@@ -2475,7 +2508,9 @@ rejectIfUserBelowRole(session, "admin")?.let { return it }
         val rangeDays = session.parms["range"]?.toIntOrNull()?.takeIf { it in 1..90 } ?: 7
         val enabledTasks = readableDatabase.rawQuery("SELECT COUNT(*) FROM tasks WHERE status > 0", null).use { it.moveToFirst(); it.getLong(0) }
         val runningTasks = runningTaskIds.size
-        val zone = java.time.ZoneId.systemDefault()
+        // 日期分桶必须跟面板时区，不能写 ZoneId.systemDefault()：否则管理员把面板时区设成
+        // Asia/Tokyo 后，脚本里的「今天」和仪表盘统计的「今天」不是同一天，跨零点时尤其明显。
+        val zone = panelZone()
         val today = java.time.LocalDate.now(zone)
         val todayStart = today.atStartOfDay(zone).toInstant()
         val tomorrowStart = today.plusDays(1).atStartOfDay(zone).toInstant()
@@ -2893,11 +2928,21 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
             // GitHub 仓库改用 curl 拉 tarball 解压，让订阅功能在本机可用。
             recordSubscriptionLog(id, "warn", log)
             val tarballUrl = githubTarballUrl(url, branch)
-            if (tarballUrl != null && !isGit) {
+            // 私有仓库（配了 SSH 密钥，或地址带凭据）不能走匿名归档下载：
+            // codeload 会回 404/401，日志里还会把「认证失败」伪装成「已回退下载」，
+            // 把用户引到错误的方向。这类仓库只能靠 git，失败就如实报错。
+            val privateRepo = (sshKeyId != null && sshKeyId > 0L) || url.contains('@')
+            if (tarballUrl != null && !isGit && !privateRepo) {
                 recordSubscriptionLog(id, "info", "git 拉取失败，回退为下载 GitHub 归档: $tarballUrl")
                 discardFailedClone(target, wasGitRepository = false)
                 val fallback = pullGithubTarball(id, tarballUrl, target)
                 if (fallback != null) return fallback
+            } else if (tarballUrl != null && privateRepo) {
+                recordSubscriptionLog(
+                    id,
+                    "error",
+                    "Git 拉取失败。该订阅配置了 SSH 密钥或地址内带凭据（私有仓库），不支持改走公开归档下载，请检查网络与凭据。",
+                )
             } else if (tarballUrl == null) {
                 recordSubscriptionLog(
                     id,
@@ -2908,6 +2953,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
             // 兜底清理：clone 失败时把这次建出来的目录清掉，避免留下只有 .git 的半残骨架
             // （带 shallow.lock），下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」。
+            // 注意放在回退之后：回退自己会重建目录，先清再拉会让「回退也失败」时连现场都没了。
             discardFailedClone(target, wasGitRepository = isGit)
             return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
         } finally {
@@ -3543,10 +3589,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
     private fun envJson(cursor: Cursor): JSONObject {
         val groups = JSONArray(cursor.string("groups_json"))
+        val secret = cursor.int("secret") == 1
         return JSONObject()
             .put("id", cursor.long("id"))
             .put("name", cursor.string("name"))
-            .put("value", cursor.string("value"))
+            // 与 Go 面板同一口径：标记为敏感的变量在响应里只回遮蔽串，避免明文出现在
+            // 列表、审计日志或浏览器缓存里；脚本运行时仍由 runtimeEnvironment 取真实值。
+            .put("value", envResponseValue(cursor.string("value"), secret))
+            .put("secret", secret)
             .put("remarks", cursor.string("remarks"))
             .put("enabled", cursor.int("enabled") == 1)
             .put("group", (0 until groups.length()).joinToString(",") { groups.optString(it) })
@@ -5962,6 +6012,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val values = ContentValues().apply {
             put("name", json.optString("name").trim())
             put("value", json.optString("value"))
+            // secret 与 Go 面板同义：标记后只在响应里遮蔽，脚本运行时仍是真实值。
+            put("secret", if (json.optBoolean("secret", false)) 1 else 0)
             put("remarks", json.optString("remarks"))
             put("enabled", if (json.optBoolean("enabled", true)) 1 else 0)
             put("groups_json", normalizeGroups(json).toString())
@@ -5972,8 +6024,20 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         return created(JSONObject().put("data", JSONObject().put("id", id)))
     }
 
+    /** 导出专用的环境变量行：值取库里的真实值，不做 secret 遮蔽。 */
+    private fun envRowsForExport(): JSONArray = queryRows(
+        "SELECT * FROM envs ORDER BY sort_order ASC, id DESC"
+    ) { cursor ->
+        envJson(cursor).apply {
+            // envJson 会把 secret 行的 value 换成 ********；导出必须给真值，
+            // 否则用户导出再导入回来，变量就变成一串星号了。
+            put("value", cursor.string("value"))
+        }
+    }
+
     private fun exportEnvs(asObject: Boolean): NanoHTTPD.Response {
-        val rows = envRows()
+        // 导出等于用户把变量搬到别处，必须给真值（与 Go 面板 export 输出明文同口径）。
+        val rows = envRowsForExport()
         if (!asObject) return ok(JSONObject().put("data", rows))
         val data = JSONObject()
         for (index in 0 until rows.length()) {
@@ -5984,7 +6048,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
     }
 
     private fun exportEnvFiles(json: JSONObject): NanoHTTPD.Response {
-        val rows = envRows()
+        val rows = envRowsForExport()
         val dotenv = StringBuilder()
         val jsonObject = JSONObject()
         for (index in 0 until rows.length()) {
@@ -6031,6 +6095,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val values = ContentValues().apply {
             put("name", name)
             put("value", json.optString("value"))
+            // 导入文件里带 secret 就照写，保证「导出 → 导入」一圈后敏感标记还在。
+            put("secret", if (json.optBoolean("secret", false)) 1 else 0)
             put("remarks", json.optString("remarks"))
             put("enabled", if (json.optBoolean("enabled", true)) 1 else 0)
             put("groups_json", normalizeGroups(json).toString())
@@ -6058,9 +6124,15 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         }
         val values = ContentValues().apply {
             listOf("name", "value", "remarks").forEach { key ->
-                if (json.has(key)) put(key, json.optString(key).let { v -> if (key == "name") v.trim() else v })
+                if (!json.has(key)) return@forEach
+                val raw = json.optString(key)
+                // 前端拿到的是遮蔽后的 ********，原样回传时不能把真值覆盖成星号。
+                // 这条与 Go 面板 handler/env.go 的 RedactedEnvSecretValue 判断同口径。
+                if (key == "value" && !shouldWriteEnvValue(raw)) return@forEach
+                put(key, if (key == "name") raw.trim() else raw)
             }
             if (json.has("enabled")) put("enabled", if (json.optBoolean("enabled")) 1 else 0)
+            if (json.has("secret")) put("secret", if (json.optBoolean("secret")) 1 else 0)
             if (json.has("group") || json.has("groups")) put("groups_json", normalizeGroups(json).toString())
             put("updated_at", Instant.now().toString())
         }
@@ -6989,7 +7061,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val tasksRunning = try {
             db.rawQuery("SELECT COUNT(*) FROM tasks WHERE status = 2", null).use { it.moveToFirst(); it.getLong(0) }
         } catch (_: Exception) { 0L }
-        val today = java.time.LocalDate.now().atStartOfDay().toString()
+        // 侧栏角标的「今日失败数」同样按面板时区切日，与仪表盘的 today_logs 口径保持一致。
+        val today = java.time.LocalDate.now(panelZone()).atStartOfDay(panelZone()).toString()
         val logsFailedToday = try {
             db.rawQuery("SELECT COUNT(*) FROM task_logs_local WHERE created_at >= ? AND status = 1", arrayOf(today)).use { it.moveToFirst(); it.getLong(0) }
         } catch (_: Exception) { 0L }
