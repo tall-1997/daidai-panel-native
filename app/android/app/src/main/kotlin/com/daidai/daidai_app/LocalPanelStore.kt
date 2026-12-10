@@ -5674,11 +5674,58 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         }
     }
 
+    /**
+     * 批量设置任务通知开关（`PUT /tasks/batch/notify`，issue #149）。
+     *
+     * 与 Go 侧 `TaskHandler.BatchSetNotify` 逐条对齐：
+     *  - 三个开关用「有没有这个键」区分「没传」与「传了 false」，false 也是一次有效修改；
+     *  - `all=true` 时改全部任务，否则必须给 `task_ids`；
+     *  - 至少设置一项，否则 400；
+     *  - 一个任务都没命中时回 404，不能用 200 表达「全军覆没」。
+     */
+    private fun batchSetTaskNotify(json: JSONObject): NanoHTTPD.Response {
+        val values = ContentValues()
+        var switches = 0
+        for (key in listOf("notify_on_failure", "notify_on_success", "notify_on_abort")) {
+            if (json.has(key) && !json.isNull(key)) {
+                values.put(key, if (json.optBoolean(key)) 1 else 0)
+                switches++
+            }
+        }
+        if (switches == 0) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "请至少设置一项通知开关")
+        values.put("updated_at", Instant.now().toString())
+
+        val all = json.optBoolean("all", false)
+        val ids = json.optJSONArray("task_ids")
+        val affected = if (all) {
+            writableDatabase.update("tasks", values, null, null)
+        } else {
+            if (ids == null || ids.length() == 0) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "请先选择任务")
+            val placeholders = List(ids.length()) { "?" }.joinToString(",")
+            val args = Array(ids.length()) { ids.optLong(it).toString() }
+            writableDatabase.update("tasks", values, "id IN ($placeholders)", args)
+        }
+        if (affected == 0) return error(NanoHTTPD.Response.Status.NOT_FOUND, "没有找到要修改的任务")
+        return ok(
+            JSONObject()
+                .put("message", "已更新 $affected 个任务的通知设置")
+                .put("success_count", affected),
+        )
+    }
+
     private fun serveTaskBatch(
         session: NanoHTTPD.IHTTPSession,
         action: String?
     ): NanoHTTPD.Response {
         val normalizedPath = session.uri.removePrefix("/api/v1").removePrefix("/api").trimEnd('/')
+        // notify 是批量设置三个通知开关（issue #149，契约要求 PUT /tasks/batch/notify），
+        // 与 enable/disable/delete/run 走同一组路由但语义不同，单独分派。
+        if (action == "notify") {
+            if (session.method != NanoHTTPD.Method.PUT) {
+                return error(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, "批量设置通知只接受 PUT")
+            }
+            return batchSetTaskNotify(body(session))
+        }
         if (action !in setOf("enable", "disable", "delete", "run")) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "批量任务操作无效")
         if (!isValidTaskBatchRequest(session.method, normalizedPath, action)) return error(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, "批量任务操作方法或路径无效")
         val json = body(session)

@@ -316,9 +316,9 @@ internal class McpTools(
 
     private fun batchSetTaskNotify(args: JSONObject): Any {
         val ids = requireIds(args, "ids")
-        // 面板的批量通知走 PUT /tasks/batch/notify，字段是 task_ids + notify_on_fail/success/abort
+        // 契约字段与 Go 侧 BatchSetNotify 一致：task_ids + notify_on_failure/success/abort
         val body = JSONObject().put("task_ids", JSONArray(ids))
-        if (args.has("notify_on_failure")) body.put("notify_on_fail", args.optBoolean("notify_on_failure"))
+        if (args.has("notify_on_failure")) body.put("notify_on_failure", args.optBoolean("notify_on_failure"))
         if (args.has("notify_on_success")) body.put("notify_on_success", args.optBoolean("notify_on_success"))
         if (args.has("notify_on_abort")) body.put("notify_on_abort", args.optBoolean("notify_on_abort"))
         return JSONObject().put("data", objectOf(call("PUT", "/tasks/batch/notify", emptyMap(), body)))
@@ -384,20 +384,27 @@ internal class McpTools(
     }
 
     private fun moveScript(args: JSONObject): Any {
-        // 面板 moveScript 读的是 source_path + target_dir
+        // 面板 moveScript 读的是 source_path + target_dir；根目录要用空串表示，
+        // 传 "." 会被 normalizeScriptPath 判成「包含无效段」（它只认空串或 "/"）。
         val body = JSONObject()
             .put("source_path", requireText(args, "path"))
-            .put("target_dir", args.optString("target_dir").ifBlank { "." })
+            .put("target_dir", scriptRootAlias(args.optString("target_dir")))
         return JSONObject().put("data", objectOf(call("PUT", "/scripts/move", emptyMap(), body)))
     }
 
     private fun copyScript(args: JSONObject): Any {
-        // 面板 copyScript 读的是 source_path + target_dir + new_name
+        // 面板 copyScript 读的是 source_path + target_dir + new_name，根目录同样用空串。
         val body = JSONObject()
             .put("source_path", requireText(args, "path"))
-            .put("target_dir", args.optString("target_dir").ifBlank { "." })
+            .put("target_dir", scriptRootAlias(args.optString("target_dir")))
         args.optString("new_name").takeIf { it.isNotEmpty() }?.let { body.put("new_name", it) }
         return JSONObject().put("data", objectOf(call("POST", "/scripts/copy", emptyMap(), body)))
+    }
+
+    /** 把用户熟悉的 "." / "./" / "/" 统一成面板认的「脚本根目录」空串。 */
+    private fun scriptRootAlias(raw: String): String {
+        val value = raw.trim()
+        return if (value.isEmpty() || value == "." || value == "./" || value == "/") "" else value
     }
 
     private fun batchDeleteScripts(args: JSONObject): Any {

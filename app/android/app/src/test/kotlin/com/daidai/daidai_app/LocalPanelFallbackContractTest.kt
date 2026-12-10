@@ -553,6 +553,39 @@ class LocalPanelFallbackContractTest {
     }
 
     @Test
+    fun `batch task routes reject unknown actions but accept the four documented ones`() {
+        // 契约（contracts/backend-api-mobile.json）要求 POST /tasks/batch/run 与
+        // PUT /tasks/batch/{enable,disable}、DELETE /tasks/batch/delete。
+        // notify 走单独分支（batchSetTaskNotify），不经这个校验函数。
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.POST, "/tasks/batch/run", "run"))
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/enable", "enable"))
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/disable", "disable"))
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.DELETE, "/tasks/batch/delete", "delete"))
+        // 方法不对要拒绝（run 必须是 POST，enable 必须是 PUT）
+        assertFalse(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/run", "run"))
+        assertFalse(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.POST, "/tasks/batch/enable", "enable"))
+        // 自造的 stop 不是合法动作
+        assertFalse(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/stop", "stop"))
+    }
+
+    @Test
+    fun `script root alias is accepted for copy and move targets`() {
+        // 面板 normalizeScriptPath 只把空串与 "/" 当脚本根目录；用户熟悉的 "." 传进去会被
+        // 判成「脚本路径包含无效段」。MCP 层必须把 "." 归一成空串。
+        assertEquals("", LocalPanelStore.normalizeScriptPath("", allowRootAlias = true))
+        assertEquals("", LocalPanelStore.normalizeScriptPath("/", allowRootAlias = true))
+        assertEquals("demo", LocalPanelStore.normalizeScriptPath("demo", allowRootAlias = true))
+        // 没有 allowRootAlias 时空串是错误
+        var threw = false
+        try {
+            LocalPanelStore.normalizeScriptPath("", allowRootAlias = false)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("空路径在非根别名模式下必须抛错", threw)
+    }
+
+    @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf(".", "subscription-1"))
