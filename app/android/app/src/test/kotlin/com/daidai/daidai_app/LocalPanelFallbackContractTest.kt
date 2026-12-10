@@ -357,6 +357,46 @@ class LocalPanelFallbackContractTest {
         )
     }
 
+    // 真机回归：开放 API 用 App Key/Secret 换到令牌后，调业务接口一律 403「未授权访问该资源」。
+    // 根因是创建应用时把 `optString("scopes")` 原样落库，库里存成 `["tasks","envs"]`，
+    // 而校验端按逗号切分，得到 `["tasks"` / `"envs"]`，永远匹配不上资源名。
+
+    @Test
+    fun `openapi scopes parse both json array and comma separated forms`() {
+        val fromJson = LocalPanelStore.parseOpenApiScopes("[\"tasks\",\"envs\"]")
+        val fromCsv = LocalPanelStore.parseOpenApiScopes("tasks,envs")
+        val fromCsvSpaces = LocalPanelStore.parseOpenApiScopes(" tasks , envs ")
+
+        assertEquals(setOf("tasks", "envs"), fromJson)
+        assertEquals(setOf("tasks", "envs"), fromCsv)
+        assertEquals(setOf("tasks", "envs"), fromCsvSpaces)
+        assertEquals(emptySet<String>(), LocalPanelStore.parseOpenApiScopes(""))
+    }
+
+    @Test
+    fun `openapi token with tasks scope can reach tasks and not envs`() {
+        // 这是真机上失败的那条路径：库里的值来自旧版创建逻辑（JSON 数组形态）
+        val stored = "[\"tasks\"]"
+        assertTrue(LocalPanelStore.isOpenApiScopeAllowed(stored, "/api/tasks"))
+        assertTrue(LocalPanelStore.isOpenApiScopeAllowed(stored, "/api/v1/tasks"))
+        assertFalse(LocalPanelStore.isOpenApiScopeAllowed(stored, "/api/envs"))
+        // 新版统一存成逗号分隔，行为必须一致
+        assertTrue(LocalPanelStore.isOpenApiScopeAllowed("tasks", "/api/tasks"))
+        assertFalse(LocalPanelStore.isOpenApiScopeAllowed("tasks", "/api/envs"))
+    }
+
+    @Test
+    fun `creating an app normalizes scopes to comma separated storage`() {
+        val withArray = LocalPanelStore.joinOpenApiScopes(JSONObject().put("scopes", JSONArray().put("tasks").put("envs")))
+        assertEquals("tasks,envs", withArray)
+
+        val withString = LocalPanelStore.joinOpenApiScopes(JSONObject().put("scopes", "tasks,envs"))
+        assertEquals("tasks,envs", withString)
+
+        val empty = LocalPanelStore.joinOpenApiScopes(JSONObject())
+        assertEquals("", empty)
+    }
+
     @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))

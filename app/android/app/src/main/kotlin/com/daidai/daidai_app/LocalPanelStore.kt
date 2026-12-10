@@ -448,9 +448,44 @@ class LocalPanelStore(
             }
         }
 
+        /**
+         * 把创建/更新请求里的 scopes 归一成库里的统一形态（逗号分隔）。
+         *
+         * 请求体可能是 JSON 数组，也可能直接是字符串。原样把 `optString` 的结果落库会得到
+         * `["tasks","envs"]` 这种带括号的字符串，读取端按逗号切分就永远匹配不上。
+         */
+        internal fun joinOpenApiScopes(json: JSONObject): String {
+            val array = json.optJSONArray("scopes")
+            if (array != null) {
+                return (0 until array.length())
+                    .map { array.optString(it).trim() }
+                    .filter(String::isNotEmpty)
+                    .joinToString(",")
+            }
+            return parseOpenApiScopes(json.optString("scopes")).joinToString(",")
+        }
+
         internal fun isOpenApiScopeAllowed(scopes: String, uri: String): Boolean {
-            val granted = scopes.split(',').map(String::trim).filter(String::isNotEmpty).toSet()
-            return openApiResource(uri) in granted
+            return openApiResource(uri) in parseOpenApiScopes(scopes)
+        }
+
+        /**
+         * 解析应用的作用域列表。
+         *
+         * `open_api_apps.scopes` 里存过两种形态：早期按请求体原样落库的 JSON 数组
+         * （`["tasks","envs"]`），以及后来统一成的逗号分隔（`tasks,envs`）。这里两种都认，
+         * 否则按逗号切成 `["tasks"` / `"envs"]` 之后永远匹配不上资源名，令牌换得到却调不了任何接口。
+         */
+        internal fun parseOpenApiScopes(scopes: String): Set<String> {
+            val trimmed = scopes.trim()
+            if (trimmed.isEmpty()) return emptySet()
+            if (trimmed.startsWith("[")) {
+                val array = runCatching { org.json.JSONArray(trimmed) }.getOrNull()
+                if (array != null) {
+                    return (0 until array.length()).mapNotNull { array.optString(it).trim().takeIf(String::isNotEmpty) }.toSet()
+                }
+            }
+            return trimmed.split(',', '，', ';').map(String::trim).filter(String::isNotEmpty).toSet()
         }
 
         internal fun normalizeApiPath(uri: String): String {
@@ -1606,7 +1641,7 @@ class LocalPanelStore(
         return ok(JSONObject().put("data", JSONObject().put("app_secret", secret)))
     }
 
-    private fun serveOpenApi(s:NanoHTTPD.IHTTPSession,u:String):NanoHTTPD.Response { val parts=u.removePrefix("/open-api/apps").trim('/').split('/');val id=parts.firstOrNull()?.toLongOrNull();val action=parts.getOrNull(1);if(id!=null&&action=="logs"&&s.method==NanoHTTPD.Method.GET)return serveOpenApiLogs(s,id);if(id!=null&&action in setOf("enable","disable")&&s.method==NanoHTTPD.Method.PUT){writableDatabase.update("open_api_apps",ContentValues().apply{put("enabled",if(action=="enable")1 else 0);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","ok"))};if(id!=null&&action=="reset-secret"&&s.method==NanoHTTPD.Method.PUT){val secret=randomToken();writableDatabase.update("open_api_apps",ContentValues().apply{put("secret",secret);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","密钥已重置").put("data",JSONObject().put("secret",secret)))};if(id!=null&&action in setOf("view-secret","show-secret")&&s.method==NanoHTTPD.Method.POST)return viewOpenApiSecret(s,id);return when{s.method==NanoHTTPD.Method.GET&&id==null->{val a=JSONArray();readableDatabase.query("open_api_apps",null,null,null,null,null,"id DESC").use{c->while(c.moveToNext())a.put(openApiJson(c))};ok(JSONObject().put("data",a))};s.method==NanoHTTPD.Method.POST&&id==null->{val j=body(s);if(j.optString("name").isBlank())return error(NanoHTTPD.Response.Status.BAD_REQUEST,"名称不能为空");val now=Instant.now().toString();val key=randomToken().take(24);val secret=randomToken();val x=writableDatabase.insert("open_api_apps",null,ContentValues().apply{put("name",j.optString("name"));put("app_key",key);put("secret",secret);put("scopes",j.optString("scopes"));put("rate_limit",j.optInt("rate_limit",60));put("enabled",1);put("created_at",now);put("updated_at",now)});ok(JSONObject().put("message","创建成功").put("data",JSONObject().put("id",x).put("app_key",key).put("app_secret",secret)))};s.method==NanoHTTPD.Method.PUT&&id!=null->{val j=body(s);val v=ContentValues().apply{if(j.has("name"))put("name",j.optString("name"));if(j.has("scopes"))put("scopes",j.optString("scopes"));if(j.has("rate_limit"))put("rate_limit",j.optInt("rate_limit"));put("updated_at",Instant.now().toString())};if(writableDatabase.update("open_api_apps",v,"id=?",arrayOf(id.toString()))>0)ok(JSONObject().put("message","更新成功"))else error(NanoHTTPD.Response.Status.NOT_FOUND,"应用不存在")};s.method==NanoHTTPD.Method.DELETE&&id!=null->{writableDatabase.delete("open_api_apps","id=?",arrayOf(id.toString()));ok(JSONObject().put("message","删除成功"))};else->error(NanoHTTPD.Response.Status.NOT_FOUND,"Open API 接口不存在")} }
+    private fun serveOpenApi(s:NanoHTTPD.IHTTPSession,u:String):NanoHTTPD.Response { val parts=u.removePrefix("/open-api/apps").trim('/').split('/');val id=parts.firstOrNull()?.toLongOrNull();val action=parts.getOrNull(1);if(id!=null&&action=="logs"&&s.method==NanoHTTPD.Method.GET)return serveOpenApiLogs(s,id);if(id!=null&&action in setOf("enable","disable")&&s.method==NanoHTTPD.Method.PUT){writableDatabase.update("open_api_apps",ContentValues().apply{put("enabled",if(action=="enable")1 else 0);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","ok"))};if(id!=null&&action=="reset-secret"&&s.method==NanoHTTPD.Method.PUT){val secret=randomToken();writableDatabase.update("open_api_apps",ContentValues().apply{put("secret",secret);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","密钥已重置").put("data",JSONObject().put("secret",secret)))};if(id!=null&&action in setOf("view-secret","show-secret")&&s.method==NanoHTTPD.Method.POST)return viewOpenApiSecret(s,id);return when{s.method==NanoHTTPD.Method.GET&&id==null->{val a=JSONArray();readableDatabase.query("open_api_apps",null,null,null,null,null,"id DESC").use{c->while(c.moveToNext())a.put(openApiJson(c))};ok(JSONObject().put("data",a))};s.method==NanoHTTPD.Method.POST&&id==null->{val j=body(s);if(j.optString("name").isBlank())return error(NanoHTTPD.Response.Status.BAD_REQUEST,"名称不能为空");val now=Instant.now().toString();val key=randomToken().take(24);val secret=randomToken();val x=writableDatabase.insert("open_api_apps",null,ContentValues().apply{put("name",j.optString("name"));put("app_key",key);put("secret",secret);put("scopes",joinOpenApiScopes(j));put("rate_limit",j.optInt("rate_limit",60));put("enabled",1);put("created_at",now);put("updated_at",now)});ok(JSONObject().put("message","创建成功").put("data",JSONObject().put("id",x).put("app_key",key).put("app_secret",secret)))};s.method==NanoHTTPD.Method.PUT&&id!=null->{val j=body(s);val v=ContentValues().apply{if(j.has("name"))put("name",j.optString("name"));if(j.has("scopes"))put("scopes",j.optString("scopes"));if(j.has("rate_limit"))put("rate_limit",j.optInt("rate_limit"));put("updated_at",Instant.now().toString())};if(writableDatabase.update("open_api_apps",v,"id=?",arrayOf(id.toString()))>0)ok(JSONObject().put("message","更新成功"))else error(NanoHTTPD.Response.Status.NOT_FOUND,"应用不存在")};s.method==NanoHTTPD.Method.DELETE&&id!=null->{writableDatabase.delete("open_api_apps","id=?",arrayOf(id.toString()));ok(JSONObject().put("message","删除成功"))};else->error(NanoHTTPD.Response.Status.NOT_FOUND,"Open API 接口不存在")} }
     private fun openApiJson(c: Cursor): JSONObject {
         val id = c.long("id")
         val todayStart = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.DAYS).toString()

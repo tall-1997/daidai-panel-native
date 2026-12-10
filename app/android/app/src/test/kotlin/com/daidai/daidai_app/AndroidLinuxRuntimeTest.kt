@@ -5,6 +5,7 @@ import java.nio.file.LinkOption
 import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -530,18 +531,24 @@ class AndroidLinuxRuntimeTest {
     }
 
     @Test
-    fun `systemTimeZoneId never returns blank`() {
-        // 设备时区拿不到时可以回落到 UTC±HH:MM，但不能返回空（空 TZ 等于不设，又会回到 UTC 偏移）
+    fun `systemTimeZoneId reflects configured zone and never returns blank`() {
+        // 设备时区拿不到时可以回落到 UTC±HH:MM，但不能返回空（空 TZ 等于不设，又会回到 UTC 偏移）。
+        // 注意不要断言具体的兜底形态：`TimeZone.getTimeZone("GMT+08:00").id` 在不同 JVM / Android
+        // 实现上既可能是 "GMT" 也可能是 "GMT+08:00"，只有「非空」和「能构造出 ZoneId」是稳定契约。
         val previous = java.util.TimeZone.getDefault()
         try {
             java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
             assertEquals("Asia/Shanghai", AndroidLinuxRuntime.systemTimeZoneId())
 
-            // 模拟只配置了固定偏移的 ROM：GMT 会被归一成 UTC±HH:MM
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            val fromUtc = AndroidLinuxRuntime.systemTimeZoneId()
+            assertTrue("expected non-blank for UTC, got '$fromUtc'", fromUtc.isNotBlank())
+
             java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("GMT+08:00"))
             val fallback = AndroidLinuxRuntime.systemTimeZoneId()
             assertTrue("expected non-blank fallback, got '$fallback'", fallback.isNotBlank())
-            assertTrue("expected UTC offset form, got '$fallback'", fallback.startsWith("UTC"))
+            // 不管返回 IANA 名还是 UTC 偏移形态，都必须能被 ZoneId 解析，否则注入给 guest 也不生效。
+            assertNotNull("expected parseable zone id, got '$fallback'", runCatching { java.time.ZoneId.of(fallback) }.getOrNull())
         } finally {
             java.util.TimeZone.setDefault(previous)
         }
