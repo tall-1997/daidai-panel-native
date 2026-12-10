@@ -2919,6 +2919,9 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
      * 用 curl 下载 GitHub 归档并解压到目标目录（`--strip-components=1` 去掉仓库名前缀）。
      *
      * 成功返回 200 响应，失败返回 null 交给调用方按原来的失败路径处理。
+     *
+     * 注意 guest 里的路径：`appContext.cacheDir` 绑定在 `/tmp/host-cache`，
+     * `appContext.filesDir` 绑定在 `/host-files`，工作目录绑定在 `/workspace`。
      */
     private fun pullGithubTarball(id: Long, tarballUrl: String, target: File): NanoHTTPD.Response? {
         val archiveDir = File(appContext.cacheDir, "subscription-archive").apply { mkdirs() }
@@ -2928,7 +2931,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 AndroidLinuxRuntime.guestCommand(
                     appContext,
                     archiveDir,
-                    listOf("/usr/bin/curl", "-sS", "-L", "-m", "300", "-o", "/host-cache/${archive.name}",
+                    listOf("/usr/bin/curl", "-sS", "-L", "-m", "300", "-o", "/tmp/host-cache/subscription-archive/${archive.name}",
                         "-w", "http=%{http_code} bytes=%{size_download}", "--", tarballUrl),
                 ) ?: return null,
                 archiveDir,
@@ -2941,7 +2944,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 recordSubscriptionLog(id, "error", downloadLog)
                 return null
             }
-            // 解压：先清空目标目录，再用 busybox/tar 解到那里，并去掉顶层目录。
+            // 解压：先清空目标目录，再用 tar 解到 /workspace，并去掉顶层目录。
             target.deleteRecursively()
             target.mkdirs()
             val extract = runLocalProcess(
@@ -2949,7 +2952,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                     appContext,
                     target,
                     listOf("/bin/sh", "-c",
-                        "tar -xzf /host-cache/${archive.name} --strip-components=1 -C /workspace && echo EXTRACT_OK"),
+                        "tar -xzf /tmp/host-cache/subscription-archive/${archive.name} --strip-components=1 -C /workspace && echo EXTRACT_OK"),
                 ) ?: return null,
                 target,
                 JSONArray().put("Extracting GitHub archive"),
