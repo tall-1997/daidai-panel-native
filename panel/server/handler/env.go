@@ -1266,6 +1266,9 @@ func (h *EnvHandler) Import(c *gin.Context) {
 		// 本机版扩展：导入文件里显式带 "secret": true 的条目才密文落库、响应遮蔽；
 		// 其余按普通变量明文存（与上游契约一致，导出再导入能正常回显）。
 		secret, _ := item["secret"].(bool)
+		// 导出会把 secret 变量的值换成遮蔽串，导入时不能把它当真值写库——
+		// 否则「导出 -> 导入」一圈下来，敏感变量就从真值变成一串星号。
+		redactedValue := value == service.RedactedEnvSecretValue
 
 		enabled := true
 		if statusVal, ok := item["status"].(float64); ok {
@@ -1282,7 +1285,19 @@ func (h *EnvHandler) Import(c *gin.Context) {
 			var existing model.EnvVar
 			if database.DB.Where("name = ? AND remarks = ?", name, remarks).First(&existing).Error == nil {
 				sealed := existing
-				if err := service.SealEnvVarForWrite(c.Request.Context(), &sealed, value); err != nil {
+				// 遮蔽串表示「这次导出没有带真值」，保留库里已有的值。
+				// ⚠️ 不能用 existing.Value：本机版的 secret 变量是密封存的（value 列为空、明文在 sealed 里），
+				// 直接取 Value 会拿到空串，密封之后就等于把真值抹掉了。这里必须解封取明文。
+				mergeValue := value
+				if redactedValue {
+					opened, openErr := service.OpenEnvVarValueStrict(c.Request.Context(), &existing)
+					if openErr != nil {
+						errors = append(errors, fmt.Sprintf("第 %d 项: 读取现有值失败: %s", i+1, openErr.Error()))
+						continue
+					}
+					mergeValue = opened
+				}
+				if err := service.SealEnvVarForWrite(c.Request.Context(), &sealed, mergeValue); err != nil {
 					errors = append(errors, fmt.Sprintf("第 %d 项: %s", i+1, err.Error()))
 					continue
 				}
@@ -1351,6 +1366,14 @@ func (h *EnvHandler) Import(c *gin.Context) {
 		nextPos, err := nextEnvPosition(database.DB, envNormalSortOrder)
 		if err != nil {
 			errors = append(errors, fmt.Sprintf("item %d: %s", i+1, err.Error()))
+			continue
+		}
+
+		// 库里没有这一行、文件里又只有遮蔽串：说明导出时真值已被抹掉（比如换了设备，
+		// 或者先删后导入）。把 ******** 当新值写进去会造出一条永远「看起来是密钥」的废变量，
+		// 这里明确报错让人手工重填。
+		if redactedValue {
+			errors = append(errors, fmt.Sprintf("第 %d 项: 变量 %s 只有遮蔽值（导出时已抹掉真值），请手工重填", i+1, name))
 			continue
 		}
 

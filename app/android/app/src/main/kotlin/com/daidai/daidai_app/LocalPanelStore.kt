@@ -5899,7 +5899,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 ),
             )
         }
-        val next = JSONArray(CronExpression.nextRunTimes(expression, 5).map { it.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME) })
+        // 传面板时区下的「现在」：任务表单展示的「下次执行」要和真正触发时的时区一致。
+        val next = JSONArray(CronExpression.nextRunTimes(expression, 5, panelNow()).map { it.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME) })
         val six = CronExpression.fieldCount(expression) == 6
         return ok(
             JSONObject().put(
@@ -6024,20 +6025,18 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         return created(JSONObject().put("data", JSONObject().put("id", id)))
     }
 
-    /** 导出专用的环境变量行：值取库里的真实值，不做 secret 遮蔽。 */
-    private fun envRowsForExport(): JSONArray = queryRows(
+    /** 把库里的原始行读成 JSON（值取真实值，供备份/内部使用）。 */
+    private fun envRowsRaw(): JSONArray = queryRows(
         "SELECT * FROM envs ORDER BY sort_order ASC, id DESC"
     ) { cursor ->
-        envJson(cursor).apply {
-            // envJson 会把 secret 行的 value 换成 ********；导出必须给真值，
-            // 否则用户导出再导入回来，变量就变成一串星号了。
-            put("value", cursor.string("value"))
-        }
+        envJson(cursor).apply { put("value", cursor.string("value")) }
     }
 
     private fun exportEnvs(asObject: Boolean): NanoHTTPD.Response {
-        // 导出等于用户把变量搬到别处，必须给真值（与 Go 面板 export 输出明文同口径）。
-        val rows = envRowsForExport()
+        // 导出与 Go 面板同口径：secret 变量在导出里也只给遮蔽串，并带上 secret 标记。
+        // 导入端认得这个遮蔽串，不会把它当真值写库（见 upsertEnv / Go 的 Import）；
+        // 这样「导出 → 导入」既不会泄露明文，也不会把真值换成星号。
+        val rows = envRows()
         if (!asObject) return ok(JSONObject().put("data", rows))
         val data = JSONObject()
         for (index in 0 until rows.length()) {
@@ -6048,7 +6047,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
     }
 
     private fun exportEnvFiles(json: JSONObject): NanoHTTPD.Response {
-        val rows = envRowsForExport()
+        // 同 exportEnvs：secret 变量同样只给遮蔽串。
+        val rows = envRows()
         val dotenv = StringBuilder()
         val jsonObject = JSONObject()
         for (index in 0 until rows.length()) {
@@ -6092,22 +6092,34 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val now = Instant.now().toString()
         val name = json.optString("name").trim()
         require(name.isNotBlank()) { "变量名不能为空" }
+        val remarks = json.optString("remarks")
+        val rawValue = json.optString("value")
+        // 导出里 secret 变量只有遮蔽串。命中时：已有行沿用库里的真值，没有的行明确报错，
+        // 绝不把 ******** 写进库——那会造出一条「看起来是密钥」的废变量。
+        val redacted = !shouldWriteEnvValue(rawValue)
+        val existing = readableDatabase.query(
+            "envs", arrayOf("id", "value"), "name = ? AND remarks = ?", arrayOf(name, remarks), null, null, null,
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.long("id") to cursor.string("value") else 0L to ""
+        }
+        val existingId = existing.first
+        if (redacted) {
+            if (existingId <= 0) {
+                throw IllegalArgumentException("变量 $name 只有遮蔽值（导出时已抹掉真值），请手工重填")
+            }
+        }
         val values = ContentValues().apply {
             put("name", name)
-            put("value", json.optString("value"))
+            if (!redacted) put("value", rawValue)
             // 导入文件里带 secret 就照写，保证「导出 → 导入」一圈后敏感标记还在。
             put("secret", if (json.optBoolean("secret", false)) 1 else 0)
-            put("remarks", json.optString("remarks"))
+            put("remarks", remarks)
             put("enabled", if (json.optBoolean("enabled", true)) 1 else 0)
             put("groups_json", normalizeGroups(json).toString())
             put("updated_at", now)
         }
-        val remarks = json.optString("remarks")
-        val existing = readableDatabase.query("envs", arrayOf("id"), "name = ? AND remarks = ?", arrayOf(name, remarks), null, null, null).use { cursor ->
-            if (cursor.moveToFirst()) cursor.long("id") else 0L
-        }
-        if (existing > 0) {
-            writableDatabase.update("envs", values, "id = ?", arrayOf(existing.toString()))
+        if (existingId > 0) {
+            writableDatabase.update("envs", values, "id = ?", arrayOf(existingId.toString()))
         } else {
             values.put("created_at", now)
             writableDatabase.insertOrThrow("envs", null, values)

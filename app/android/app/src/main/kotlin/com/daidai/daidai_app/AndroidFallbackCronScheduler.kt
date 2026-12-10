@@ -237,11 +237,16 @@ internal object CronExpression {
     }
 
     
+    /**
+     * 从 [from] 起算接下来的 [count] 次执行时刻。
+     *
+     * [from] 决定按哪个时区解释 cron 表达式，调用方必须传「面板时区下的现在」
+     * （`LocalPanelStore.panelNow()`）或带时区的基准时刻；传 null 会退回设备时区，
+     * 只在纯工具场景（如离线校验表达式语法）才应该这样用。
+     */
     fun nextRunTimes(expression: String, count: Int = 5, from: ZonedDateTime? = null): List<ZonedDateTime> {
         if (count <= 0 || !isValid(expression)) return emptyList()
-        // 默认起点必须用面板时区：任务表单展示的「下次执行」要和真正触发时的时区一致，
-        // 否则设了面板时区后，页面上算出来的时刻和实际触发时刻对不上。显式传 from（含时区）时按调用方的算。
-        val base = from ?: store.panelNow()
+        val base = from ?: ZonedDateTime.now()
         val fields = expression.trim().split(Regex("\\s+"))
         val sixField = fields.size == 6
         var cursor = base.withNano(0).plusSeconds(1)
