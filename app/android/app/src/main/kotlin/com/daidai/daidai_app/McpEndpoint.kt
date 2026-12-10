@@ -30,8 +30,10 @@ internal class McpEndpoint(
 
     /** 处理一次 MCP 请求。返回 null 表示「不是 MCP 请求」，由调用方继续分发。 */
     fun handle(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response? {
-        val uri = LocalPanelStore.normalizeApiPath(session.uri)
-        if (uri != "/mcp") return null
+        // normalizeApiPath 把 /api/v1/mcp 归一到 /api/v1/mcp（不去掉 /api 前缀），
+        // 所以这里匹配的是带前缀的形态。
+        val uri = LocalPanelStore.normalizeApiPath(session.uri ?: "")
+        if (uri != "/api/v1/mcp" && uri != "/api/mcp") return null
 
         if (!store.mcpEnabled()) {
             return LocalPanelStore.mcpJsonError(
