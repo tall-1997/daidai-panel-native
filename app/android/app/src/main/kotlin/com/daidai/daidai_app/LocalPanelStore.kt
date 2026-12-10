@@ -7238,12 +7238,49 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         if (contentType.isNotEmpty()) headers["content-type"] = contentType
         val session = ReplaySession(method.uppercase(), "/api/v1" + apiPath, headers, body ?: "")
         val response = try {
-            serve(session)
+            dispatchReplay(session)
         } catch (error: Exception) {
             return 500 to JSONObject().put("error", error.message ?: error.javaClass.simpleName).toString()
         }
         val text = readResponseText(response)
         return statusCodeOf(response) to text
+    }
+
+    /**
+     * 按路径把回放请求分派给对应的 handler——与 [LocalPanelHttpServer] 的分派口径一致，
+     * 所以回放走的就是正常请求那条路，鉴权与审计不会被跳过。
+     */
+    private fun dispatchReplay(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        val uri = session.uri
+        val api = normalizeApiPath(uri)
+        return when {
+            api.startsWith("/api/tasks") -> serveTasks(session)
+            api.startsWith("/api/logs") -> serveLogs(session)
+            api.startsWith("/api/envs") -> serveEnvs(session)
+            api.startsWith("/api/scripts") -> serveScripts(session)
+            api.startsWith("/api/subscriptions") -> serveSubscriptions(session)
+            api.startsWith("/api/deps") -> serveDependencies(session)
+            api.startsWith("/api/notifications") -> serveNotifications(session)
+            api.startsWith("/api/open-api") -> serveOpenApiToken(session)
+            api.startsWith("/api/configs") -> serveConfigs(session)
+            api.startsWith("/api/system/dashboard") -> serveDashboard(session)
+            api.startsWith("/api/system/stats") -> ok(serveDashboardStats())
+            api.startsWith("/api/system/backups") || api.startsWith("/api/system/backup") ||
+                api.startsWith("/api/system/restore") -> serveBackup(session)
+            api.startsWith("/api/system/info") || api.startsWith("/api/system/machine-code") ->
+                ok(
+                    JSONObject().put(
+                        "data",
+                        JSONObject()
+                            .put("mode", "android_local")
+                            .put("version", installedVersionName())
+                            .put("hostname", android.os.Build.MODEL ?: "android")
+                            .put("os", "Android ${android.os.Build.VERSION.RELEASE}")
+                            .put("arch", AndroidLinuxRuntime.currentAbi()),
+                    ),
+                )
+            else -> error(NanoHTTPD.Response.Status.NOT_FOUND, "回放接口不存在：$api")
+        }
     }
 
     private class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

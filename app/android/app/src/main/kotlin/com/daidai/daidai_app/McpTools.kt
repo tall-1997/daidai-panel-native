@@ -93,6 +93,7 @@ internal class McpTools(
                 "is_pinned", "last_run_at", "last_running_time", "next_run_at", "schedule_hint", "env_scope",
             )
             decorateTask(out, item)
+            out
         }
         return paginated(result, items)
     }
@@ -102,7 +103,11 @@ internal class McpTools(
         // 面板没有 GET /tasks/:id（APP 也是这样取详情），用列表 all=1 取全量再按 ID 挑。
         val result = call("GET", "/tasks", mapOf("all" to "1"))
         for (item in itemsOf(result)) {
-            if (item.optLong("id") == id) return taskDetail(item)
+            if (item.optLong("id") == id) {
+                // 详情给全量字段，额外补上派生字段（与 Go 侧 taskDetail 一致）
+                decorateTask(item, item)
+                return item
+            }
         }
         throw McpToolException("任务 $id 不存在")
     }

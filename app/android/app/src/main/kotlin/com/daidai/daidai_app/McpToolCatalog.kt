@@ -383,7 +383,12 @@ internal object McpToolCatalog {
         annotations: McpProtocol.ToolAnnotations,
     ) = McpProtocol.ToolDescriptor(name, title, description, inputSchema, annotations)
 
-    private val byName: Map<String, McpProtocol.ToolDescriptor> = ALL.associateBy { it.name }
-
-    fun describe(name: String): McpProtocol.ToolDescriptor? = byName[name]
+    /**
+     * 按名字取工具描述。
+     *
+     * 刻意每次现查 [ALL] 而不是用惰性 map：Kotlin 的 object 属性按声明顺序初始化，
+     * 如果 byName 定义在 ALL 之前（或反过来被更早的初始化块引用），会拿到 null 的 map。
+     * 44 个元素的线性查找开销可以忽略，换来的是不会因为声明顺序踩坑。
+     */
+    fun describe(name: String): McpProtocol.ToolDescriptor? = ALL.firstOrNull { it.name == name }
 }

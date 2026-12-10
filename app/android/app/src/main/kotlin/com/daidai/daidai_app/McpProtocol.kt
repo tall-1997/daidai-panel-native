@@ -116,7 +116,7 @@ internal object McpProtocol {
     fun toolListJson(names: Set<String>): JSONArray {
         val array = JSONArray()
         for (name in names) {
-            val descriptor = McpTools.describe(name) ?: continue
+            val descriptor = McpToolCatalog.describe(name) ?: continue
             array.put(
                 JSONObject()
                     .put("name", descriptor.name)
