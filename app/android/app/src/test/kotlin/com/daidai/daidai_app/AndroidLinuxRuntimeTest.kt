@@ -5,6 +5,7 @@ import java.nio.file.LinkOption
 import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -505,5 +506,51 @@ class AndroidLinuxRuntimeTest {
         val root = Files.createTempDirectory("linux-runtime-linker-empty").toFile()
 
         assertFalse(AndroidLinuxRuntime.verifyRootfsLibraries(root))
+    }
+
+    // 真机回归：脚本/任务/终端里的时间曾经比手机本地时间差 8 小时，因为 baseEnvironment 从没注入 TZ，
+    // PRoot 里的 Ubuntu 自带 UTC。下面三条覆盖取值优先级与校验。
+
+    @Test
+    fun `normalizeTimezoneId accepts IANA names and UTC`() {
+        assertEquals("Asia/Shanghai", AndroidLinuxRuntime.normalizeTimezoneId("Asia/Shanghai"))
+        assertEquals("Asia/Tokyo", AndroidLinuxRuntime.normalizeTimezoneId("  Asia/Tokyo  "))
+        assertEquals("UTC", AndroidLinuxRuntime.normalizeTimezoneId("UTC"))
+        assertEquals("UTC", AndroidLinuxRuntime.normalizeTimezoneId("Z"))
+        // 空串表示跟随设备系统时区
+        assertEquals("", AndroidLinuxRuntime.normalizeTimezoneId(""))
+    }
+
+    @Test
+    fun `normalizeTimezoneId rejects fixed offsets and garbage`() {
+        // guest 里的 glibc/musl 不认 +08:00 这种固定偏移，传进去等于没设，必须拒绝
+        assertEquals(null, AndroidLinuxRuntime.normalizeTimezoneId("+08:00"))
+        assertEquals(null, AndroidLinuxRuntime.normalizeTimezoneId("-05:00"))
+        assertEquals(null, AndroidLinuxRuntime.normalizeTimezoneId("Bad/Zone"))
+        assertEquals(null, AndroidLinuxRuntime.normalizeTimezoneId("Local"))
+    }
+
+    @Test
+    fun `systemTimeZoneId reflects configured zone and never returns blank`() {
+        // 设备时区拿不到时可以回落到 UTC±HH:MM，但不能返回空（空 TZ 等于不设，又会回到 UTC 偏移）。
+        // 注意不要断言具体的兜底形态：`TimeZone.getTimeZone("GMT+08:00").id` 在不同 JVM / Android
+        // 实现上既可能是 "GMT" 也可能是 "GMT+08:00"，只有「非空」和「能构造出 ZoneId」是稳定契约。
+        val previous = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            assertEquals("Asia/Shanghai", AndroidLinuxRuntime.systemTimeZoneId())
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            val fromUtc = AndroidLinuxRuntime.systemTimeZoneId()
+            assertTrue("expected non-blank for UTC, got '$fromUtc'", fromUtc.isNotBlank())
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("GMT+08:00"))
+            val fallback = AndroidLinuxRuntime.systemTimeZoneId()
+            assertTrue("expected non-blank fallback, got '$fallback'", fallback.isNotBlank())
+            // 不管返回 IANA 名还是 UTC 偏移形态，都必须能被 ZoneId 解析，否则注入给 guest 也不生效。
+            assertNotNull("expected parseable zone id, got '$fallback'", runCatching { java.time.ZoneId.of(fallback) }.getOrNull())
+        } finally {
+            java.util.TimeZone.setDefault(previous)
+        }
     }
 }

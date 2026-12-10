@@ -97,6 +97,8 @@ class LocalPanelStore(
 
     companion object {
         const val SCHEMA_VERSION = 20
+        /** 面板时区配置键，与 AndroidLinuxRuntime.PANEL_TIMEZONE_KEY 同值。 */
+        const val PANEL_TIMEZONE_KEY = AndroidLinuxRuntime.PANEL_TIMEZONE_KEY
         private const val RAW_LOG_TICKET_TTL_SECONDS = 120
         internal val LOCAL_USERS_CREATE_SQL = """CREATE TABLE local_users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,6 +231,33 @@ class LocalPanelStore(
             return args
         }
 
+        /**
+         * 把 GitHub 仓库地址转成 codeload 的 tarball 地址；不是 GitHub 就返回 null。
+         *
+         * 为什么要这条兜底：本机 rootfs 里的 git 2.43 只编了 gnutls 后端，真机实测访问 GitHub
+         * 无论 HTTP/1.1 还是 HTTP/2、各种 http.* 参数组合全部失败（GnuTLS recv error -110 /
+         * 超时）；而同一环境下的 curl 8.5（OpenSSL + HTTP/2）访问同一端点 0.6 秒稳定成功。
+         * 于是 git 失败时改用 curl 拉 tarball 解压，至少让订阅功能可用（代价是没有 .git，
+         * 每次全量拉取）。
+         */
+        internal fun githubTarballUrl(remoteUrl: String, branch: String): String? {
+            val trimmed = remoteUrl.trim()
+            val rawRepo = when {
+                trimmed.startsWith("https://github.com/") -> trimmed.removePrefix("https://github.com/")
+                trimmed.startsWith("http://github.com/") -> trimmed.removePrefix("http://github.com/")
+                trimmed.startsWith("git@github.com:") -> trimmed.removePrefix("git@github.com:")
+                else -> return null
+            }.removeSuffix("/")
+            val repo = if (rawRepo.endsWith(".git")) rawRepo.dropLast(4) else rawRepo
+            // 必须是 owner/repo 两段，且不含额外路径（否则是子目录地址，tarball 语义不同）。
+            val segments = repo.split('/').filter(String::isNotEmpty)
+            if (segments.size != 2) return null
+            if (segments.any { it.startsWith("-") || it.contains(' ') || it.contains('?') || it.contains('#') }) return null
+            val ref = branch.trim().ifEmpty { "HEAD" }
+            if (!isSafeGitRef(ref) && ref != "HEAD") return null
+            return "https://codeload.github.com/${segments[0]}/${segments[1]}/tar.gz/$ref"
+        }
+
         internal fun gitPullGuestArgs(branch: String): List<String>? {
             val args = mutableListOf("/usr/bin/git", "-C", "/workspace", "pull", "--ff-only")
             val trimmedBranch = branch.trim()
@@ -255,11 +284,21 @@ class LocalPanelStore(
             return if (fromLoopback && forwarded.isNotEmpty()) forwarded else remoteHost
         }
 
-        internal fun canCloneIntoDirectory(exists: Boolean, isDirectory: Boolean, isGitRepo: Boolean, hasEntries: Boolean): Boolean {
-            if (isGitRepo) return true
-            if (!exists) return true
-            if (!isDirectory) return false
-            return !hasEntries
+        internal fun canCloneIntoDirectory(exists: Boolean, isDirectory: Boolean, isGitRepo: Boolean, hasEntries: Boolean): Boolean =
+            if (isGitRepo) true
+            else if (!exists) true
+            else if (!isDirectory) false
+            else !hasEntries
+
+        /**
+         * clone 失败后清理半成品目录。
+         *
+         * 只在「这次拉取之前该目录还不是 Git 仓库」时删除——原本已经是仓库的（增量 pull 失败）
+         * 不能动，里面是用户已有的订阅内容。
+         */
+        internal fun discardFailedCloneDirectory(target: File, wasGitRepository: Boolean): Boolean {
+            if (wasGitRepository) return false
+            return runCatching { target.deleteRecursively() }.getOrDefault(false)
         }
 
         internal fun sanitizeWorkspaceLeaf(raw: String, fallback: String): String {
@@ -436,9 +475,44 @@ class LocalPanelStore(
             }
         }
 
+        /**
+         * 把创建/更新请求里的 scopes 归一成库里的统一形态（逗号分隔）。
+         *
+         * 请求体可能是 JSON 数组，也可能直接是字符串。原样把 `optString` 的结果落库会得到
+         * `["tasks","envs"]` 这种带括号的字符串，读取端按逗号切分就永远匹配不上。
+         */
+        internal fun joinOpenApiScopes(json: JSONObject): String {
+            val array = json.optJSONArray("scopes")
+            if (array != null) {
+                return (0 until array.length())
+                    .map { array.optString(it).trim() }
+                    .filter(String::isNotEmpty)
+                    .joinToString(",")
+            }
+            return parseOpenApiScopes(json.optString("scopes")).joinToString(",")
+        }
+
         internal fun isOpenApiScopeAllowed(scopes: String, uri: String): Boolean {
-            val granted = scopes.split(',').map(String::trim).filter(String::isNotEmpty).toSet()
-            return openApiResource(uri) in granted
+            return openApiResource(uri) in parseOpenApiScopes(scopes)
+        }
+
+        /**
+         * 解析应用的作用域列表。
+         *
+         * `open_api_apps.scopes` 里存过两种形态：早期按请求体原样落库的 JSON 数组
+         * （`["tasks","envs"]`），以及后来统一成的逗号分隔（`tasks,envs`）。这里两种都认，
+         * 否则按逗号切成 `["tasks"` / `"envs"]` 之后永远匹配不上资源名，令牌换得到却调不了任何接口。
+         */
+        internal fun parseOpenApiScopes(scopes: String): Set<String> {
+            val trimmed = scopes.trim()
+            if (trimmed.isEmpty()) return emptySet()
+            if (trimmed.startsWith("[")) {
+                val array = runCatching { org.json.JSONArray(trimmed) }.getOrNull()
+                if (array != null) {
+                    return (0 until array.length()).mapNotNull { array.optString(it).trim().takeIf(String::isNotEmpty) }.toSet()
+                }
+            }
+            return trimmed.split(',', '，', ';').map(String::trim).filter(String::isNotEmpty).toSet()
         }
 
         internal fun normalizeApiPath(uri: String): String {
@@ -1594,7 +1668,7 @@ class LocalPanelStore(
         return ok(JSONObject().put("data", JSONObject().put("app_secret", secret)))
     }
 
-    private fun serveOpenApi(s:NanoHTTPD.IHTTPSession,u:String):NanoHTTPD.Response { val parts=u.removePrefix("/open-api/apps").trim('/').split('/');val id=parts.firstOrNull()?.toLongOrNull();val action=parts.getOrNull(1);if(id!=null&&action=="logs"&&s.method==NanoHTTPD.Method.GET)return serveOpenApiLogs(s,id);if(id!=null&&action in setOf("enable","disable")&&s.method==NanoHTTPD.Method.PUT){writableDatabase.update("open_api_apps",ContentValues().apply{put("enabled",if(action=="enable")1 else 0);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","ok"))};if(id!=null&&action=="reset-secret"&&s.method==NanoHTTPD.Method.PUT){val secret=randomToken();writableDatabase.update("open_api_apps",ContentValues().apply{put("secret",secret);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","密钥已重置").put("data",JSONObject().put("secret",secret)))};if(id!=null&&action in setOf("view-secret","show-secret")&&s.method==NanoHTTPD.Method.POST)return viewOpenApiSecret(s,id);return when{s.method==NanoHTTPD.Method.GET&&id==null->{val a=JSONArray();readableDatabase.query("open_api_apps",null,null,null,null,null,"id DESC").use{c->while(c.moveToNext())a.put(openApiJson(c))};ok(JSONObject().put("data",a))};s.method==NanoHTTPD.Method.POST&&id==null->{val j=body(s);if(j.optString("name").isBlank())return error(NanoHTTPD.Response.Status.BAD_REQUEST,"名称不能为空");val now=Instant.now().toString();val key=randomToken().take(24);val secret=randomToken();val x=writableDatabase.insert("open_api_apps",null,ContentValues().apply{put("name",j.optString("name"));put("app_key",key);put("secret",secret);put("scopes",j.optString("scopes"));put("rate_limit",j.optInt("rate_limit",60));put("enabled",1);put("created_at",now);put("updated_at",now)});ok(JSONObject().put("message","创建成功").put("data",JSONObject().put("id",x).put("app_key",key).put("app_secret",secret)))};s.method==NanoHTTPD.Method.PUT&&id!=null->{val j=body(s);val v=ContentValues().apply{if(j.has("name"))put("name",j.optString("name"));if(j.has("scopes"))put("scopes",j.optString("scopes"));if(j.has("rate_limit"))put("rate_limit",j.optInt("rate_limit"));put("updated_at",Instant.now().toString())};if(writableDatabase.update("open_api_apps",v,"id=?",arrayOf(id.toString()))>0)ok(JSONObject().put("message","更新成功"))else error(NanoHTTPD.Response.Status.NOT_FOUND,"应用不存在")};s.method==NanoHTTPD.Method.DELETE&&id!=null->{writableDatabase.delete("open_api_apps","id=?",arrayOf(id.toString()));ok(JSONObject().put("message","删除成功"))};else->error(NanoHTTPD.Response.Status.NOT_FOUND,"Open API 接口不存在")} }
+    private fun serveOpenApi(s:NanoHTTPD.IHTTPSession,u:String):NanoHTTPD.Response { val parts=u.removePrefix("/open-api/apps").trim('/').split('/');val id=parts.firstOrNull()?.toLongOrNull();val action=parts.getOrNull(1);if(id!=null&&action=="logs"&&s.method==NanoHTTPD.Method.GET)return serveOpenApiLogs(s,id);if(id!=null&&action in setOf("enable","disable")&&s.method==NanoHTTPD.Method.PUT){writableDatabase.update("open_api_apps",ContentValues().apply{put("enabled",if(action=="enable")1 else 0);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","ok"))};if(id!=null&&action=="reset-secret"&&s.method==NanoHTTPD.Method.PUT){val secret=randomToken();writableDatabase.update("open_api_apps",ContentValues().apply{put("secret",secret);put("updated_at",Instant.now().toString())},"id=?",arrayOf(id.toString()));return ok(JSONObject().put("message","密钥已重置").put("data",JSONObject().put("secret",secret)))};if(id!=null&&action in setOf("view-secret","show-secret")&&s.method==NanoHTTPD.Method.POST)return viewOpenApiSecret(s,id);return when{s.method==NanoHTTPD.Method.GET&&id==null->{val a=JSONArray();readableDatabase.query("open_api_apps",null,null,null,null,null,"id DESC").use{c->while(c.moveToNext())a.put(openApiJson(c))};ok(JSONObject().put("data",a))};s.method==NanoHTTPD.Method.POST&&id==null->{val j=body(s);if(j.optString("name").isBlank())return error(NanoHTTPD.Response.Status.BAD_REQUEST,"名称不能为空");val now=Instant.now().toString();val key=randomToken().take(24);val secret=randomToken();val x=writableDatabase.insert("open_api_apps",null,ContentValues().apply{put("name",j.optString("name"));put("app_key",key);put("secret",secret);put("scopes",joinOpenApiScopes(j));put("rate_limit",j.optInt("rate_limit",60));put("enabled",1);put("created_at",now);put("updated_at",now)});ok(JSONObject().put("message","创建成功").put("data",JSONObject().put("id",x).put("app_key",key).put("app_secret",secret)))};s.method==NanoHTTPD.Method.PUT&&id!=null->{val j=body(s);val v=ContentValues().apply{if(j.has("name"))put("name",j.optString("name"));if(j.has("scopes"))put("scopes",j.optString("scopes"));if(j.has("rate_limit"))put("rate_limit",j.optInt("rate_limit"));put("updated_at",Instant.now().toString())};if(writableDatabase.update("open_api_apps",v,"id=?",arrayOf(id.toString()))>0)ok(JSONObject().put("message","更新成功"))else error(NanoHTTPD.Response.Status.NOT_FOUND,"应用不存在")};s.method==NanoHTTPD.Method.DELETE&&id!=null->{writableDatabase.delete("open_api_apps","id=?",arrayOf(id.toString()));ok(JSONObject().put("message","删除成功"))};else->error(NanoHTTPD.Response.Status.NOT_FOUND,"Open API 接口不存在")} }
     private fun openApiJson(c: Cursor): JSONObject {
         val id = c.long("id")
         val todayStart = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.DAYS).toString()
@@ -2061,10 +2135,10 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val keyword = session.parms["keyword"]?.trim().orEmpty()
         val level = session.parms["level"]?.trim().orEmpty()
         val lines = mutableListOf(
-            "INFO Android local fallback panel is serving API requests",
+            "INFO Android local panel is serving API requests",
             "INFO Script workspace root: app sandbox scripts directory",
-            "INFO Runtime mode: android_local_fallback",
-            "WARN Embedded Go core may be unavailable; fallback endpoints are active"
+            "INFO Runtime mode: android_local",
+            "INFO Core: Local panel core (Kotlin) ${installedVersionName()}"
         )
         readableDatabase.rawQuery(
             "SELECT id, status, logs_json, updated_at FROM script_runs ORDER BY updated_at DESC LIMIT 50",
@@ -2185,6 +2259,16 @@ rejectIfUserCannotMutate(session)?.let { return it }
             val value = configPrefs.getString("auto_install_deps", "true") ?: "true"
             data.put("auto_install_deps", JSONObject().put("value", value).put("default_value", "true"))
         }
+        if (!data.has(PANEL_TIMEZONE_KEY)) {
+            // 未配置时 value 为空串，default_value 给出设备当前时区，便于设置页显示「跟随系统（Asia/Shanghai）」。
+            data.put(
+                PANEL_TIMEZONE_KEY,
+                JSONObject()
+                    .put("value", "")
+                    .put("default_value", AndroidLinuxRuntime.systemTimeZoneId())
+                    .put("follows_system", true),
+            )
+        }
         return ok(JSONObject().put("data", data))
     }
 
@@ -2197,10 +2281,21 @@ rejectIfUserCannotMutate(session)?.let { return it }
         return try { body(session).apply { if (!has("key")) put("key", key) } } catch (_: Exception) { JSONObject().apply { put("key", key) } }
     }
 
+    /**
+     * 配置值不合法时的提示文案。
+     *
+     * 原来所有配置项都回「必须是合法的 HTTP(S) 地址」，时区填错时用户会以为要去填网址。
+     */
+    private fun configValidationMessage(key: String): String = when {
+        key == PANEL_TIMEZONE_KEY -> "timezone 必须是合法的时区名（如 Asia/Shanghai、UTC），留空表示跟随设备系统时区"
+        key in mirrorConfigKeys -> "$key 必须是合法的 HTTP(S) 地址"
+        else -> "$key 取值无效"
+    }
+
     private fun setConfig(json: JSONObject): NanoHTTPD.Response {
         val configKey = json.optString("key").ifBlank { json.optString("_key") }
         val value = normalizedConfigValue(configKey, json.optString("value"))
-            ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, "$configKey 必须是合法的 HTTP(S) 地址")
+            ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, configValidationMessage(configKey))
         synchronized(AndroidLinuxRuntime.mirrorConfigLock) {
             upsertConfig(configKey, value)
             if (configKey in mirrorConfigKeys) AndroidLinuxRuntime.ensureRootfsReady(appContext)
@@ -2212,7 +2307,7 @@ rejectIfUserCannotMutate(session)?.let { return it }
         val values = linkedMapOf<String, String>()
         for (key in configs.keys()) {
             values[key] = normalizedConfigValue(key, configs.optString(key))
-                ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, "$key 必须是合法的 HTTP(S) 地址")
+                ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, configValidationMessage(key))
         }
         synchronized(AndroidLinuxRuntime.mirrorConfigLock) {
             values.forEach { (key, value) -> upsertConfig(key, value) }
@@ -2237,7 +2332,7 @@ rejectIfUserCannotMutate(session)?.let { return it }
     private fun upsertConfig(key: String, value: String, persistPreference: Boolean = true) {
         require(key.isNotBlank()) { "配置 key 不能为空" }
         val normalizedValue = normalizedConfigValue(key, value)
-            ?: throw IllegalArgumentException("$key 必须是合法的 HTTP(S) 地址")
+            ?: throw IllegalArgumentException(configValidationMessage(key))
         val values = ContentValues().apply {
             put("key", key)
             put("value", normalizedValue)
@@ -2250,6 +2345,11 @@ rejectIfUserCannotMutate(session)?.let { return it }
         if (persistPreference && key in mirrorConfigKeys) {
             check(configPrefs.edit().putString(key, normalizedValue).commit()) { "无法持久化镜像配置" }
         }
+        if (persistPreference && key == PANEL_TIMEZONE_KEY) {
+            // 时区要同步落到 SharedPreferences：脚本/任务/终端构造进程环境时读的是那里
+            // （AndroidLinuxRuntime.baseEnvironment），不走数据库查询。
+            check(configPrefs.edit().putString(key, normalizedValue).commit()) { "无法持久化面板时区" }
+        }
     }
 
     private fun normalizedConfigValue(key: String, value: String): String? =
@@ -2261,6 +2361,13 @@ rejectIfUserCannotMutate(session)?.let { return it }
                     AndroidLinuxRuntime.coerceLinuxMirror(AndroidLinuxRuntime.selectedDistribution(appContext), normalized, null)
                 }
                 else -> AndroidLinuxRuntime.normalizeMirrorUrl(value)
+            }
+        } else if (key == PANEL_TIMEZONE_KEY) {
+            // 面板时区：留空表示「跟随设备系统时区」，否则必须是能被 tzdata 识别的 IANA 名称。
+            // 与 Go 参考实现同一个语义（那里默认 Asia/Shanghai，本机版默认跟随系统，更适合个人手机）。
+            when {
+                value.isBlank() -> ""
+                else -> AndroidLinuxRuntime.normalizeTimezoneId(value)
             }
         } else value
 
@@ -2291,6 +2398,11 @@ rejectIfUserCannotMutate(session)?.let { return it }
         "false", "0", "no", "off" -> false
         else -> fallback
     }
+
+    /** 安装包的 versionName。取不到时回落到标识串，便于在面板上分辨环境。 */
+    private fun installedVersionName(): String = runCatching {
+        appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
+    }.getOrNull() ?: "android-local"
 
     fun serveBackup(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
 rejectIfUserBelowRole(session, "admin")?.let { return it }
@@ -2395,8 +2507,12 @@ rejectIfUserBelowRole(session, "admin")?.let { return it }
         }
         val data = JSONObject().apply {
             put("mode", "android_local")
-            put("version", "0.3.15")
-            put("core_status", "Kotlin fallback (Go Core requires Android <=15)")
+            // 版本号取安装包的 versionName：以前这里写死成 "0.3.15"，升级到 3.0.0 后仪表盘与
+            // 关于页仍显示旧版本，排查问题时会误判设备上跑的是哪一版。
+            put("version", installedVersionName())
+            // Kotlin 面板自 v1.0.16 起就是唯一的本地后端（Go Core 桥接与 mobilecore.aar 已删除），
+            // 原来那句 "Go Core requires Android <=15" 会让人以为本机降级了，按实际架构描述。
+            put("core_status", "Local panel core (Kotlin)")
             put("tasks", taskCount)
             put("envs", envCount)
             put("deps", depCount)
@@ -2757,20 +2873,116 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 guest,
                 target,
                 JSONArray().put("Pulling Git subscription $url"),
-                ScriptCompatibility.INSTALL_TIMEOUT_SECONDS,
+                ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS,
                 extraEnvironment = sshEnv,
                 subscriptionId = id,
             )
             val log = (0 until result.logs.length()).joinToString("\n") { result.logs.optString(it) }
-            recordSubscriptionLog(id, if (result.exitCode == 0) "info" else "error", log)
-            if (result.status == "aborted") return ok(JSONObject().put("data", JSONObject().put("id", id).put("stopped", true).put("status", "stopped")))
-            if (result.exitCode != 0) return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
-            writableDatabase.execSQL("UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?", arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id))
-            ok(JSONObject().put("data", JSONObject().put("id", id).put("path", directoryName).put("status", "success")))
+            if (result.status == "aborted") {
+                recordSubscriptionLog(id, "info", log)
+                return ok(JSONObject().put("data", JSONObject().put("id", id).put("stopped", true).put("status", "stopped")))
+            }
+            if (result.exitCode == 0) {
+                recordSubscriptionLog(id, "info", log)
+                writableDatabase.execSQL("UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?", arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id))
+                return ok(JSONObject().put("data", JSONObject().put("id", id).put("path", directoryName).put("status", "success")))
+            }
+
+            // git 失败时不立刻放弃：本机 rootfs 的 git 只有 gnutls 后端，真机实测访问 GitHub
+            // 会稳定失败（TLS 中断 / 超时），而 curl 走 OpenSSL + HTTP/2 是好的。
+            // GitHub 仓库改用 curl 拉 tarball 解压，让订阅功能在本机可用。
+            recordSubscriptionLog(id, "warn", log)
+            val tarballUrl = githubTarballUrl(url, branch)
+            if (tarballUrl != null && !isGit) {
+                recordSubscriptionLog(id, "info", "git 拉取失败，回退为下载 GitHub 归档: $tarballUrl")
+                discardFailedClone(target, wasGitRepository = false)
+                val fallback = pullGithubTarball(id, tarballUrl, target)
+                if (fallback != null) return fallback
+            } else if (tarballUrl == null) {
+                recordSubscriptionLog(
+                    id,
+                    "error",
+                    "Git 拉取失败。若目标是 GitHub 仓库，本机 git 的 TLS 后端（gnutls）在当前网络下不可用，可用 https://github.com/owner/repo 形式让面板改走归档下载。",
+                )
+            }
+
+            // 兜底清理：clone 失败时把这次建出来的目录清掉，避免留下只有 .git 的半残骨架
+            // （带 shallow.lock），下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」。
+            discardFailedClone(target, wasGitRepository = isGit)
+            return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
         } finally {
             cleanup()
         }
     }
+
+    /**
+     * 用 curl 下载 GitHub 归档并解压到目标目录（`--strip-components=1` 去掉仓库名前缀）。
+     *
+     * 成功返回 200 响应，失败返回 null 交给调用方按原来的失败路径处理。
+     *
+     * 注意 guest 里的路径：`appContext.cacheDir` 绑定在 `/tmp/host-cache`，
+     * `appContext.filesDir` 绑定在 `/host-files`，工作目录绑定在 `/workspace`。
+     */
+    private fun pullGithubTarball(id: Long, tarballUrl: String, target: File): NanoHTTPD.Response? {
+        val archiveDir = File(appContext.cacheDir, "subscription-archive").apply { mkdirs() }
+        val archive = File(archiveDir, "sub-$id-${System.nanoTime()}.tar.gz")
+        return try {
+            val download = runLocalProcess(
+                AndroidLinuxRuntime.guestCommand(
+                    appContext,
+                    archiveDir,
+                    listOf("/usr/bin/curl", "-sS", "-L", "-m", "300", "-o", "/tmp/host-cache/subscription-archive/${archive.name}",
+                        "-w", "http=%{http_code} bytes=%{size_download}", "--", tarballUrl),
+                ) ?: return null,
+                archiveDir,
+                JSONArray().put("Downloading GitHub archive $tarballUrl"),
+                ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS,
+                subscriptionId = id,
+            )
+            val downloadLog = (0 until download.logs.length()).joinToString("\n") { download.logs.optString(it) }
+            if (download.exitCode != 0 || !archive.isFile || archive.length() == 0L) {
+                recordSubscriptionLog(id, "error", downloadLog)
+                return null
+            }
+            // 解压：先清空目标目录，再用 tar 解到 /workspace，并去掉顶层目录。
+            target.deleteRecursively()
+            target.mkdirs()
+            val extract = runLocalProcess(
+                AndroidLinuxRuntime.guestCommand(
+                    appContext,
+                    target,
+                    listOf("/bin/sh", "-c",
+                        "tar -xzf /tmp/host-cache/subscription-archive/${archive.name} --strip-components=1 -C /workspace && echo EXTRACT_OK"),
+                ) ?: return null,
+                target,
+                JSONArray().put("Extracting GitHub archive"),
+                ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS,
+                subscriptionId = id,
+            )
+            val extractLog = (0 until extract.logs.length()).joinToString("\n") { extract.logs.optString(it) }
+            if (extract.exitCode != 0) {
+                recordSubscriptionLog(id, "error", extractLog)
+                return null
+            }
+            recordSubscriptionLog(id, "info", "已通过归档下载完成订阅拉取（无 .git，每次全量）")
+            writableDatabase.execSQL(
+                "UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?",
+                arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id),
+            )
+            ok(JSONObject().put("data", JSONObject().put("id", id).put("path", target.name).put("status", "success").put("source", "tarball")))
+        } finally {
+            runCatching { archive.delete() }
+        }
+    }
+
+    /**
+     * 清掉失败 clone 留下的目标目录。
+     *
+     * 只在「这次拉取之前该目录还不是 Git 仓库」时删除——原本就已经是仓库的（增量 pull 失败）
+     * 不能动，里面是用户已有的订阅内容。
+     */
+    private fun discardFailedClone(target: File, wasGitRepository: Boolean) =
+        discardFailedCloneDirectory(target, wasGitRepository)
 
     private fun gitSshEnvironment(sshKeyId: Long?): Pair<Map<String, String>, () -> Unit> {
         if (sshKeyId == null || sshKeyId <= 0L) return emptyMap<String, String>() to {}
@@ -5964,7 +6176,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
     private fun createDependencies(json: JSONObject): NanoHTTPD.Response {
         val names = json.optJSONArray("names") ?: JSONArray()
-        val depType = normalizeDependencyType(json.optString("type", "nodejs"))
+        // type 必须显式给出（与上游一致）：以前默认成 "nodejs"，把 `{"names":["requests"]}` 这种
+        // 没写类型的 Python 包请求当成 npm 包装进依赖表，用户看到的是「装上了」但脚本 import 失败，
+        // 而且装进去的是 npm 上同名但完全无关的另一个包。
+        val rawType = json.optString("type").trim()
+        if (rawType.isEmpty()) {
+            return error(NanoHTTPD.Response.Status.BAD_REQUEST, "缺少 type 字段；请求体应为 {\"type\": \"python\"|\"nodejs\"|\"system\", \"names\": [...]}")
+        }
+        val depType = normalizeDependencyType(rawType)
             ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, "UNSUPPORTED_DEPENDENCY_TYPE: Android fallback supports pip/python, npm/nodejs, and rootfs system packages")
         if (names.length() == 0) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "缺少 names 数组或内容为空；请求体应为 {\"type\": ..., \"names\": [...]}")
         val now = Instant.now().toString()
@@ -6122,12 +6341,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         } catch (_: Exception) { emptyMap() }
     }
 
-    private fun normalizeDependencyType(raw: String): String? = when (raw.trim().lowercase()) {
-        "python", "pip" -> "python"
-        "node", "nodejs", "npm" -> "nodejs"
-        "system", "linux", "os", "apk", "apt", "apt-get", "yum", "dnf" -> raw.trim().lowercase()
-        else -> null
-    }
+    private fun normalizeDependencyType(raw: String): String? = DependencyStorage.normalizeDependencyTypeValue(raw)
 
     private fun installedPipResponse(): NanoHTTPD.Response {
         if (!AndroidLinuxRuntime.guestRuntimeAvailable(appContext, "/usr/bin/python3")) {

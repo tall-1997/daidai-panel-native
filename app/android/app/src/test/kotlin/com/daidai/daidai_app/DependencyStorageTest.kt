@@ -102,4 +102,30 @@ class DependencyStorageTest {
         assertFalse(dir.resolve("package-lock.json").exists())
         assertTrue(dir.listFiles().orEmpty().any { it.name.startsWith("package-lock.json.broken-") })
     }
+
+    // 真机回归：`POST /deps {"names":["requests"]}` 曾经被当 npm 包安装（默认 type=nodejs），
+    // 用户看到「已安装」但 Python 脚本 import 仍然失败，而且装的是 npm 上同名无关包。
+    // 修复后 type 必须显式给出；这里锁住归一化规则，避免又冒出默认值。
+
+    @Test
+    fun `dependency type aliases normalize to internal values`() {
+        assertEquals("python", DependencyStorage.normalizeDependencyTypeValue("python"))
+        assertEquals("python", DependencyStorage.normalizeDependencyTypeValue("pip"))
+        assertEquals("python", DependencyStorage.normalizeDependencyTypeValue("  Python  "))
+        assertEquals("nodejs", DependencyStorage.normalizeDependencyTypeValue("nodejs"))
+        assertEquals("nodejs", DependencyStorage.normalizeDependencyTypeValue("npm"))
+        assertEquals("nodejs", DependencyStorage.normalizeDependencyTypeValue("node"))
+        assertEquals("apt", DependencyStorage.normalizeDependencyTypeValue("apt"))
+        assertEquals("apk", DependencyStorage.normalizeDependencyTypeValue("apk"))
+    }
+
+    @Test
+    fun `blank dependency type is rejected instead of defaulting to nodejs`() {
+        // 空 / 纯空格都不能被猜成某个包管理器
+        assertEquals(null, DependencyStorage.normalizeDependencyTypeValue(""))
+        assertEquals(null, DependencyStorage.normalizeDependencyTypeValue("   "))
+        // 不认识的类型同样拒绝
+        assertEquals(null, DependencyStorage.normalizeDependencyTypeValue("cargo"))
+        assertEquals(null, DependencyStorage.normalizeDependencyTypeValue("maven"))
+    }
 }

@@ -185,6 +185,9 @@ object AndroidLinuxRuntime {
         return compat
     }
 
+    /** 面板时区配置键。空值表示跟随设备系统时区。 */
+    const val PANEL_TIMEZONE_KEY = "timezone"
+
     fun baseEnvironment(context: Context, workingDir: File): MutableMap<String, String> {
         val configured = mirrorConfig(context)
         val mirrors = MirrorConfig(
@@ -205,10 +208,59 @@ object AndroidLinuxRuntime {
             "GLIBC_TUNABLES" to "glibc.pthread.rseq=0",
             "LD_LIBRARY_PATH" to "${nativeCompatDir(context).absolutePath}:${nativeLibraryDir(context).absolutePath}",
         ).apply {
+            // 时区必须显式注入：PRoot 里的 Ubuntu/Alpine 自带的是 UTC，没有 TZ 时
+            // Python 的 datetime.now()、shell 的 date、cron 的本地时间都会和手机上显示的差几个小时。
+            // 取值优先级：面板时区配置 → 设备系统时区。
+            put("TZ", panelTimezone(context) ?: systemTimeZoneId())
             prootLoader?.let { putAll(prootEnvironment(it, context.cacheDir)) }
             nodeRuntimeOptions(currentAbi())?.let { put("NODE_OPTIONS", it) }
             putAll(mirrorEnvironment(mirrors))
         }
+    }
+
+    /**
+     * 面板时区配置值；未配置（空串）时返回 null，由调用方回落到设备系统时区。
+     *
+     * 与 Go 参考实现的 `timezone` 配置项同义：影响日志时间、定时任务的日期判断和脚本里的 TZ。
+     * 值和镜像配置存在同一份 SharedPreferences 里（LocalPanelStore.upsertConfig 负责写入）。
+     */
+    fun panelTimezone(context: Context): String? = runCatching {
+        val preferences = context.getSharedPreferences(MIRROR_PREFERENCES, Context.MODE_PRIVATE)
+        preferences.getString(PANEL_TIMEZONE_KEY, null)?.trim()?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
+
+    /**
+     * 校验面板时区取值：必须是 tzdata 认识的名字（`Asia/Shanghai`、`UTC` 之类）。
+     *
+     * 空串表示「跟随设备系统时区」，原样返回空串。`ZoneId.of` 会接受 `+08:00` 这类固定偏移，
+     * 但 guest 里的 glibc/musl 只认 IANA 名称与 `UTC`，固定偏移传进去等于没设，所以这里拒掉。
+     */
+    internal fun normalizeTimezoneId(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val zone = runCatching { java.time.ZoneId.of(trimmed) }.getOrNull() ?: return null
+        return when {
+            zone.id == "UTC" || zone.id == "Z" -> "UTC"
+            zone.id.startsWith("+") || zone.id.startsWith("-") -> null
+            else -> zone.id
+        }
+    }
+
+    /**
+     * 设备当前时区的 IANA id（如 Asia/Shanghai）。
+     *
+     * 优先取值能被 guest 里的 tzdata 识别的 zone id；设备若只配置了固定偏移（某些精简 ROM），
+     * 回落到 POSIX 的 `UTC±HH:MM` 形式，保证 guest 至少与设备同一时刻，而不是差几个小时。
+     */
+    internal fun systemTimeZoneId(): String {
+        val zoneId = java.util.TimeZone.getDefault().id
+        if (zoneId.isNullOrBlank() || zoneId.uppercase() == "GMT" || zoneId.uppercase() == "UTC") {
+            val totalMinutes = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
+            val sign = if (totalMinutes >= 0) "+" else "-"
+            val abs = kotlin.math.abs(totalMinutes)
+            return "UTC$sign%02d:%02d".format(abs / 60, abs % 60)
+        }
+        return zoneId
     }
 
     internal fun nodeRuntimeOptions(abi: String): String? =

@@ -7,6 +7,15 @@ internal object ScriptCompatibility {
     const val MAX_AUTO_INSTALLS = 8
     const val INSTALL_TIMEOUT_SECONDS = 90L
 
+    /**
+     * Git 拉取（clone / pull）的超时。
+     *
+     * 不能复用 [INSTALL_TIMEOUT_SECONDS]：90 秒是给 pip/npm 单包安装用的，而一次 GitHub clone
+     * 在移动网络或经代理时经常要一两分钟，原来照搬这个值会让订阅拉取稳定超时，还把半残的
+     * `.git` 留在脚本目录里。
+     */
+    const val GIT_OPERATION_TIMEOUT_SECONDS = 600L
+
     internal data class Scan(
         val pythonPackages: Set<String> = emptySet(),
         val nodePackages: Set<String> = emptySet(),

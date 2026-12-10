@@ -476,12 +476,14 @@ class LocalPanelHttpServer(
     private fun systemHealth(force: Boolean = false): JSONObject {
         val now = System.currentTimeMillis()
         val cached = cachedHealth
-        if (!force) {
-            return cached ?: JSONObject()
-                .put("items", JSONArray())
-                .put("last_checked_at", JSONObject.NULL)
-        }
+        // 缓存命中（未过期）直接返回。
         if (cached != null && now - cachedHealthAtMillis < HEALTH_CHECK_TTL_MILLIS) {
+            return cached
+        }
+        // 缓存过期且客户端没有要求强制刷新：返回旧结果，由客户端点「重新检测」（POST）来刷新，
+        // 避免每次打开诊断页都在主线程上启动一轮 proot smoke。
+        // 注意这里不能像以前那样在「从未算过」时也返回空列表——那样第一次打开诊断页永远是空白。
+        if (!force && cached != null) {
             return cached
         }
         // 已有请求在刷新时立即返回旧结果，绝不让并发请求同时启动 proot 探测。

@@ -20,6 +20,20 @@ internal object DependencyStorage {
     fun pythonSitePackages(filesDir: File, version: String = PYTHON_VERSION): File =
         File(filesDir, "deps/python/$version/site-packages")
 
+    /**
+     * 把请求里的依赖类型归一成内部取值；不认识就返回 null（调用方回 400）。
+     *
+     * 注意这里**不做默认值**：`POST /deps` 缺 type 时要报错，不能猜成某个包管理器。
+     * 曾经默认猜成 "nodejs"，导致 `{"names":["requests"]}` 这种没写类型的 Python 包请求
+     * 被当成 npm 包安装——用户以为装上了，脚本里 import 却仍然失败。
+     */
+    fun normalizeDependencyTypeValue(raw: String): String? = when (raw.trim().lowercase()) {
+        "python", "pip" -> "python"
+        "node", "nodejs", "npm" -> "nodejs"
+        "system", "linux", "os", "apk", "apt", "apt-get", "yum", "dnf" -> raw.trim().lowercase()
+        else -> null
+    }
+
     fun npmCache(filesDir: File): File = File(filesDir, "deps/cache/npm")
 
     private val nodeRequireCompatiblePackageSpecs = mapOf(

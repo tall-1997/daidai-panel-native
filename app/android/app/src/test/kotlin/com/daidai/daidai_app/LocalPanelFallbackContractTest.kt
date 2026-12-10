@@ -1,6 +1,7 @@
 package com.daidai.daidai_app
 
 import fi.iki.elonen.NanoHTTPD
+import java.nio.file.Files
 import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -316,6 +317,122 @@ class LocalPanelFallbackContractTest {
         assertTrue(LocalPanelStore.canCloneIntoDirectory(true, true, false, false))
         assertFalse(LocalPanelStore.canCloneIntoDirectory(true, true, false, true))
         assertFalse(LocalPanelStore.canCloneIntoDirectory(true, false, false, false))
+    }
+
+    // 真机回归：GitHub clone 超时后留下了只有 .git 半残骨架的目录（连 shallow.lock 都在），
+    // 下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」，用户只能手动删目录才能恢复。
+
+    @Test
+    fun `failed first clone removes the half built directory`() {
+        val root = Files.createTempDirectory("sub-failed-clone").toFile()
+        val target = root.resolve("dev-sub").apply { mkdirs() }
+        target.resolve(".git/shallow.lock").apply { parentFile.mkdirs(); writeText("lock") }
+
+        val removed = LocalPanelStore.discardFailedCloneDirectory(target, wasGitRepository = false)
+
+        assertTrue("expected directory to be removed", removed)
+        assertFalse("expected target to be gone", target.exists())
+    }
+
+    @Test
+    fun `failed pull keeps an existing git repository untouched`() {
+        val root = Files.createTempDirectory("sub-failed-pull").toFile()
+        val target = root.resolve("dev-sub").apply { mkdirs() }
+        target.resolve(".git/HEAD").apply { parentFile.mkdirs(); writeText("ref: refs/heads/main") }
+        target.resolve("keep.js").writeText("console.log(1)")
+
+        val removed = LocalPanelStore.discardFailedCloneDirectory(target, wasGitRepository = true)
+
+        assertFalse("expected existing repo to be kept", removed)
+        assertTrue(target.exists())
+        assertEquals("console.log(1)", target.resolve("keep.js").readText())
+    }
+
+    @Test
+    fun `git operations get a longer timeout than package installs`() {
+        // 90 秒是给单包安装的；GitHub clone 在移动网络下经常超过它，照搬会让订阅拉取稳定超时。
+        assertTrue(
+            "git timeout must exceed install timeout",
+            ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS > ScriptCompatibility.INSTALL_TIMEOUT_SECONDS,
+        )
+    }
+
+    // 真机回归：开放 API 用 App Key/Secret 换到令牌后，调业务接口一律 403「未授权访问该资源」。
+    // 根因是创建应用时把 `optString("scopes")` 原样落库，库里存成 `["tasks","envs"]`，
+    // 而校验端按逗号切分，得到 `["tasks"` / `"envs"]`，永远匹配不上资源名。
+
+    @Test
+    fun `openapi scopes parse both json array and comma separated forms`() {
+        val fromJson = LocalPanelStore.parseOpenApiScopes("[\"tasks\",\"envs\"]")
+        val fromCsv = LocalPanelStore.parseOpenApiScopes("tasks,envs")
+        val fromCsvSpaces = LocalPanelStore.parseOpenApiScopes(" tasks , envs ")
+
+        assertEquals(setOf("tasks", "envs"), fromJson)
+        assertEquals(setOf("tasks", "envs"), fromCsv)
+        assertEquals(setOf("tasks", "envs"), fromCsvSpaces)
+        assertEquals(emptySet<String>(), LocalPanelStore.parseOpenApiScopes(""))
+    }
+
+    @Test
+    fun `openapi token with tasks scope can reach tasks and not envs`() {
+        // 这是真机上失败的那条路径：库里的值来自旧版创建逻辑（JSON 数组形态）
+        val stored = "[\"tasks\"]"
+        assertTrue(LocalPanelStore.isOpenApiScopeAllowed(stored, "/api/tasks"))
+        assertTrue(LocalPanelStore.isOpenApiScopeAllowed(stored, "/api/v1/tasks"))
+        assertFalse(LocalPanelStore.isOpenApiScopeAllowed(stored, "/api/envs"))
+        // 新版统一存成逗号分隔，行为必须一致
+        assertTrue(LocalPanelStore.isOpenApiScopeAllowed("tasks", "/api/tasks"))
+        assertFalse(LocalPanelStore.isOpenApiScopeAllowed("tasks", "/api/envs"))
+    }
+
+    @Test
+    fun `creating an app normalizes scopes to comma separated storage`() {
+        val withArray = LocalPanelStore.joinOpenApiScopes(JSONObject().put("scopes", JSONArray().put("tasks").put("envs")))
+        assertEquals("tasks,envs", withArray)
+
+        val withString = LocalPanelStore.joinOpenApiScopes(JSONObject().put("scopes", "tasks,envs"))
+        assertEquals("tasks,envs", withString)
+
+        val empty = LocalPanelStore.joinOpenApiScopes(JSONObject())
+        assertEquals("", empty)
+    }
+
+    // 真机实测：本机 rootfs 的 git 2.43 只有 gnutls 后端，访问 GitHub 稳定失败（TLS 中断/超时），
+    // 而 curl 8.5（OpenSSL + HTTP/2）访问同一端点 0.6 秒成功。所以 git 失败时回退成下载归档。
+
+    @Test
+    fun `github remote maps to codeload tarball url`() {
+        assertEquals(
+            "https://codeload.github.com/octocat/Hello-World/tar.gz/master",
+            LocalPanelStore.githubTarballUrl("https://github.com/octocat/Hello-World.git", "master"),
+        )
+        // 不带 .git 后缀同样识别
+        assertEquals(
+            "https://codeload.github.com/owner/repo/tar.gz/main",
+            LocalPanelStore.githubTarballUrl("https://github.com/owner/repo", "main"),
+        )
+        // SSH 形式
+        assertEquals(
+            "https://codeload.github.com/owner/repo/tar.gz/dev",
+            LocalPanelStore.githubTarballUrl("git@github.com:owner/repo.git", "dev"),
+        )
+        // 空分支回落到 HEAD
+        assertEquals(
+            "https://codeload.github.com/owner/repo/tar.gz/HEAD",
+            LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", ""),
+        )
+    }
+
+    @Test
+    fun `non github and malformed remotes have no tarball fallback`() {
+        // 非 GitHub 主机不转换（不能把任意主机当 codeload 拼）
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://gitlab.com/owner/repo.git", "main"))
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://gitee.com/owner/repo.git", "main"))
+        // 子路径不是仓库根，tarball 语义不同
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo/tree/main/sub", "main"))
+        // 危险分支名不能拼进 URL
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", "--upload-pack=id"))
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", "a b"))
     }
 
     @Test
