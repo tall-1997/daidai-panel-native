@@ -397,6 +397,44 @@ class LocalPanelFallbackContractTest {
         assertEquals("", empty)
     }
 
+    // 真机实测：本机 rootfs 的 git 2.43 只有 gnutls 后端，访问 GitHub 稳定失败（TLS 中断/超时），
+    // 而 curl 8.5（OpenSSL + HTTP/2）访问同一端点 0.6 秒成功。所以 git 失败时回退成下载归档。
+
+    @Test
+    fun `github remote maps to codeload tarball url`() {
+        assertEquals(
+            "https://codeload.github.com/octocat/Hello-World/tar.gz/master",
+            LocalPanelStore.githubTarballUrl("https://github.com/octocat/Hello-World.git", "master"),
+        )
+        // 不带 .git 后缀同样识别
+        assertEquals(
+            "https://codeload.github.com/owner/repo/tar.gz/main",
+            LocalPanelStore.githubTarballUrl("https://github.com/owner/repo", "main"),
+        )
+        // SSH 形式
+        assertEquals(
+            "https://codeload.github.com/owner/repo/tar.gz/dev",
+            LocalPanelStore.githubTarballUrl("git@github.com:owner/repo.git", "dev"),
+        )
+        // 空分支回落到 HEAD
+        assertEquals(
+            "https://codeload.github.com/owner/repo/tar.gz/HEAD",
+            LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", ""),
+        )
+    }
+
+    @Test
+    fun `non github and malformed remotes have no tarball fallback`() {
+        // 非 GitHub 主机不转换（不能把任意主机当 codeload 拼）
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://gitlab.com/owner/repo.git", "main"))
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://gitee.com/owner/repo.git", "main"))
+        // 子路径不是仓库根，tarball 语义不同
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo/tree/main/sub", "main"))
+        // 危险分支名不能拼进 URL
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", "--upload-pack=id"))
+        assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", "a b"))
+    }
+
     @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))

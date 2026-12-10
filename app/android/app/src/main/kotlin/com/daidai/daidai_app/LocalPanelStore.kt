@@ -231,6 +231,33 @@ class LocalPanelStore(
             return args
         }
 
+        /**
+         * 把 GitHub 仓库地址转成 codeload 的 tarball 地址；不是 GitHub 就返回 null。
+         *
+         * 为什么要这条兜底：本机 rootfs 里的 git 2.43 只编了 gnutls 后端，真机实测访问 GitHub
+         * 无论 HTTP/1.1 还是 HTTP/2、各种 http.* 参数组合全部失败（GnuTLS recv error -110 /
+         * 超时）；而同一环境下的 curl 8.5（OpenSSL + HTTP/2）访问同一端点 0.6 秒稳定成功。
+         * 于是 git 失败时改用 curl 拉 tarball 解压，至少让订阅功能可用（代价是没有 .git，
+         * 每次全量拉取）。
+         */
+        internal fun githubTarballUrl(remoteUrl: String, branch: String): String? {
+            val trimmed = remoteUrl.trim()
+            val repo = when {
+                trimmed.startsWith("https://github.com/") -> trimmed.removePrefix("https://github.com/")
+                trimmed.startsWith("http://github.com/") -> trimmed.removePrefix("http://github.com/")
+                trimmed.startsWith("git@github.com:") -> trimmed.removePrefix("git@github.com:")
+                else -> return null
+            }.removeSuffix("/")
+            if (repo.endsWith(".git")) repo = repo.dropLast(4)
+            // 必须是 owner/repo 两段，且不含额外路径（否则是子目录地址，tarball 语义不同）。
+            val segments = repo.split('/').filter(String::isNotEmpty)
+            if (segments.size != 2) return null
+            if (segments.any { it.startsWith("-") || it.contains(' ') || it.contains('?') || it.contains('#') }) return null
+            val ref = branch.trim().ifEmpty { "HEAD" }
+            if (!isSafeGitRef(ref) && ref != "HEAD") return null
+            return "https://codeload.github.com/${segments[0]}/${segments[1]}/tar.gz/$ref"
+        }
+
         internal fun gitPullGuestArgs(branch: String): List<String>? {
             val args = mutableListOf("/usr/bin/git", "-C", "/workspace", "pull", "--ff-only")
             val trimmedBranch = branch.trim()
@@ -2851,19 +2878,97 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 subscriptionId = id,
             )
             val log = (0 until result.logs.length()).joinToString("\n") { result.logs.optString(it) }
-            recordSubscriptionLog(id, if (result.exitCode == 0) "info" else "error", log)
-            if (result.status == "aborted") return ok(JSONObject().put("data", JSONObject().put("id", id).put("stopped", true).put("status", "stopped")))
-            if (result.exitCode != 0) {
-                // clone 失败（超时、网络中断、认证失败）时把这次建出来的目录清掉：
-                // 否则会留下一个只有 .git 半残骨架、连 shallow.lock 都没删的空工作区，
-                // 下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」，只能手动删目录才能恢复。
-                discardFailedClone(target, wasGitRepository = isGit)
-                return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
+            if (result.status == "aborted") {
+                recordSubscriptionLog(id, "info", log)
+                return ok(JSONObject().put("data", JSONObject().put("id", id).put("stopped", true).put("status", "stopped")))
             }
-            writableDatabase.execSQL("UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?", arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id))
-            ok(JSONObject().put("data", JSONObject().put("id", id).put("path", directoryName).put("status", "success")))
+            if (result.exitCode == 0) {
+                recordSubscriptionLog(id, "info", log)
+                writableDatabase.execSQL("UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?", arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id))
+                return ok(JSONObject().put("data", JSONObject().put("id", id).put("path", directoryName).put("status", "success")))
+            }
+
+            // git 失败时不立刻放弃：本机 rootfs 的 git 只有 gnutls 后端，真机实测访问 GitHub
+            // 会稳定失败（TLS 中断 / 超时），而 curl 走 OpenSSL + HTTP/2 是好的。
+            // GitHub 仓库改用 curl 拉 tarball 解压，让订阅功能在本机可用。
+            recordSubscriptionLog(id, "warn", log)
+            val tarballUrl = githubTarballUrl(url, branch)
+            if (tarballUrl != null && !isGit) {
+                recordSubscriptionLog(id, "info", "git 拉取失败，回退为下载 GitHub 归档: $tarballUrl")
+                discardFailedClone(target, wasGitRepository = false)
+                val fallback = pullGithubTarball(id, tarballUrl, target)
+                if (fallback != null) return fallback
+            } else if (tarballUrl == null) {
+                recordSubscriptionLog(
+                    id,
+                    "error",
+                    "Git 拉取失败。若目标是 GitHub 仓库，本机 git 的 TLS 后端（gnutls）在当前网络下不可用，可用 https://github.com/owner/repo 形式让面板改走归档下载。",
+                )
+            }
+
+            // 兜底清理：clone 失败时把这次建出来的目录清掉，避免留下只有 .git 的半残骨架
+            // （带 shallow.lock），下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」。
+            discardFailedClone(target, wasGitRepository = isGit)
+            return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
         } finally {
             cleanup()
+        }
+    }
+
+    /**
+     * 用 curl 下载 GitHub 归档并解压到目标目录（`--strip-components=1` 去掉仓库名前缀）。
+     *
+     * 成功返回 200 响应，失败返回 null 交给调用方按原来的失败路径处理。
+     */
+    private fun pullGithubTarball(id: Long, tarballUrl: String, target: File): NanoHTTPD.Response? {
+        val archiveDir = File(appContext.cacheDir, "subscription-archive").apply { mkdirs() }
+        val archive = File(archiveDir, "sub-$id-${System.nanoTime()}.tar.gz")
+        return try {
+            val download = runLocalProcess(
+                AndroidLinuxRuntime.guestCommand(
+                    appContext,
+                    archiveDir,
+                    listOf("/usr/bin/curl", "-sS", "-L", "-m", "300", "-o", "/host-cache/${archive.name}",
+                        "-w", "http=%{http_code} bytes=%{size_download}", "--", tarballUrl),
+                ) ?: return null,
+                archiveDir,
+                JSONArray().put("Downloading GitHub archive $tarballUrl"),
+                ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS,
+                subscriptionId = id,
+            )
+            val downloadLog = (0 until download.logs.length()).joinToString("\n") { download.logs.optString(it) }
+            if (download.exitCode != 0 || !archive.isFile || archive.length() == 0L) {
+                recordSubscriptionLog(id, "error", downloadLog)
+                return null
+            }
+            // 解压：先清空目标目录，再用 busybox/tar 解到那里，并去掉顶层目录。
+            target.deleteRecursively()
+            target.mkdirs()
+            val extract = runLocalProcess(
+                AndroidLinuxRuntime.guestCommand(
+                    appContext,
+                    target,
+                    listOf("/bin/sh", "-c",
+                        "tar -xzf /host-cache/${archive.name} --strip-components=1 -C /workspace && echo EXTRACT_OK"),
+                ) ?: return null,
+                target,
+                JSONArray().put("Extracting GitHub archive"),
+                ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS,
+                subscriptionId = id,
+            )
+            val extractLog = (0 until extract.logs.length()).joinToString("\n") { extract.logs.optString(it) }
+            if (extract.exitCode != 0) {
+                recordSubscriptionLog(id, "error", extractLog)
+                return null
+            }
+            recordSubscriptionLog(id, "info", "已通过归档下载完成订阅拉取（无 .git，每次全量）")
+            writableDatabase.execSQL(
+                "UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?",
+                arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id),
+            )
+            ok(JSONObject().put("data", JSONObject().put("id", id).put("path", target.name).put("status", "success").put("source", "tarball")))
+        } finally {
+            runCatching { archive.delete() }
         }
     }
 
