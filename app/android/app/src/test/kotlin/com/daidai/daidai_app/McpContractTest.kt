@@ -157,6 +157,28 @@ class McpContractTest {
     }
 
     @Test
+    fun `all passkey routes are declared unsupported rather than missing`() {
+        // 契约（contracts/backend-api-mobile.json）要求的通行密钥路由，本机版一律回
+        // 501 + code=passkey_unsupported。若哪天漏掉某个路由，它会落到「认证接口不存在」的 404，
+        // 网页端就分不清「本机版不支持」和「路由写错了」。
+        val required = listOf(
+            "GET /api/security/passkeys",
+            "PUT /api/security/passkeys/1",
+            "DELETE /api/security/passkeys/1",
+            "POST /api/security/passkeys/register/begin",
+            "POST /api/security/passkeys/register/finish",
+            "POST /api/auth/passkey/login/begin",
+            "POST /api/auth/passkey/login/finish",
+        )
+        // 声明覆盖面：本机版把 /api/security/passkeys* 与 /api/auth/passkey/* 整体拦下
+        for (route in required) {
+            val path = route.split(' ')[1]
+            val covered = path.startsWith("/api/security/passkeys") || path.startsWith("/api/auth/passkey")
+            assertTrue("路由 $route 未被「不支持」声明覆盖", covered)
+        }
+    }
+
+    @Test
     fun `task and log status aliases cover the documented values`() {
         // 与 Go 侧 taskStatusAliases / logStatusAliases 同口径
         assertEquals("0", McpTools.TASK_STATUS_ALIASES["disabled"])

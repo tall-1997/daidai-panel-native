@@ -1050,6 +1050,8 @@ class LocalPanelStore(
             session.method == NanoHTTPD.Method.POST && uri == "/api/auth/avatar" -> authenticated(session) { userId -> uploadAvatar(session, userId) }
             session.method == NanoHTTPD.Method.DELETE && uri == "/api/auth/avatar" -> authenticated(session) { userId -> deleteAvatar(userId) }
             session.method == NanoHTTPD.Method.GET && uri == "/api/auth/avatar/file" -> authenticated(session) { userId -> serveAvatar(userId) }
+            session.method == NanoHTTPD.Method.POST && uri == "/api/auth/passkey/login/begin" -> passkeyUnsupported()
+            session.method == NanoHTTPD.Method.POST && uri == "/api/auth/passkey/login/finish" -> passkeyUnsupported()
             session.method == NanoHTTPD.Method.GET && uri == "/api/auth/preferences" ->
                 authenticated(session) { userId -> getUserPreferences(userId) }
             session.method == NanoHTTPD.Method.PUT && uri == "/api/auth/preferences" ->
@@ -1058,10 +1060,28 @@ class LocalPanelStore(
         }
     }
 
+    /**
+     * 通行密钥相关接口的统一回应：本机版不支持。
+     *
+     * 用 501 Not Implemented + 稳定错误码 `passkey_unsupported`，而不是笼统的 404：
+     * 网页端与 APP 能据此显示「本机版不支持通行密钥，请改用密码登录」，
+     * 用户不会以为是自己点错了。真正的 WebAuthn 需要 CBOR/COSE 解析与 ES256/RS256 验签，
+     * 不在本机版范围内（Go 面板有完整实现）。
+     */
+    private fun passkeyUnsupported(): NanoHTTPD.Response = error(
+        NanoHTTPD.Response.Status.NOT_IMPLEMENTED,
+        "本机版不支持通行密钥（WebAuthn），请使用密码登录",
+        JSONObject().put("code", "passkey_unsupported").put("supported", false),
+    )
+
     fun serveSecurity(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val uri = normalizeApiPath(session.uri)
         val tail = uri.removePrefix("/api/security/")
         val parts = tail.split('/').filter(String::isNotBlank)
+        // 通行密钥（WebAuthn）不在本机版支持范围内：它需要完整 CBOR/COSE 解析与签名校验，
+        // 本机版没有实现。这里显式回 501 + 稳定错误码，而不是让它落到「认证接口不存在」这种
+        // 含糊的 404 —— 网页端据此能给出「本机版不支持」的准确提示，而不是让用户反复重试。
+        if (uri.startsWith("/api/security/passkeys")) return passkeyUnsupported()
         if (isSelfServiceSecurityRoute(session.method, uri)) {
             return authenticated(session) {
                 when {
