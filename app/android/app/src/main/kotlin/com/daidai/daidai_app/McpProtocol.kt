@@ -155,9 +155,9 @@ internal object McpProtocol {
     fun headText(text: String, limit: Int): Pair<String, Boolean> {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size <= limit) return text to false
-        var cut = limit
-        // 回退到字符起始字节（0xxxxxxx 或 11xxxxxx）
-        while (cut > 0 && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
+        var cut = limit.coerceAtLeast(0)
+        // 回退到字符起始字节（0xxxxxxx 或 11xxxxxx）；cut 必须 < size 才能读 bytes[cut]
+        while (cut > 0 && cut < bytes.size && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
         return String(bytes, 0, cut, Charsets.UTF_8) to true
     }
 
@@ -165,7 +165,8 @@ internal object McpProtocol {
     fun tailText(text: String, limit: Int): Pair<String, Boolean> {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size <= limit) return text to false
-        var start = bytes.size - limit
+        var start = (bytes.size - limit).coerceAtLeast(0)
+        // 前进到字符起始字节；循环天然有 start < size 的上界
         while (start < bytes.size && (bytes[start].toInt() and 0xC0) == 0x80) start++
         return String(bytes, start, bytes.size - start, Charsets.UTF_8) to true
     }

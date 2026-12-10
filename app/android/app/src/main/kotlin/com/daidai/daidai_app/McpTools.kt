@@ -119,11 +119,10 @@ internal class McpTools(
     }
 
     private fun listTaskLabels(): Any {
-        // GET /tasks/labels 返回裸数组，不能走 call（它只会解对象）。
-        val (status, payload) = dispatcher.request("GET", "/tasks/labels", emptyMap(), null)
-        if (status !in 200..299) throw apiError(status, payload)
-        val array = runCatching { JSONArray(payload) }.getOrNull()
-            ?: throw McpToolException("面板接口返回了无法解析的内容（HTTP $status）")
+        // 面板的 GET /tasks/labels 返回 {"data":[{name,count}...]}（包了一层 data），
+        // 与 Go 面板的裸数组不同，这里按本机实现的实际形态解析。
+        val result = call("GET", "/tasks/labels", emptyMap())
+        val array = result.optJSONArray("data") ?: JSONArray()
         val labels = JSONArray()
         for (i in 0 until array.length()) labels.put(array.optJSONObject(i) ?: JSONObject())
         return JSONObject().put("total", labels.length()).put("labels", labels)
@@ -212,9 +211,10 @@ internal class McpTools(
                 .put("next_offset", total).put("truncated", false).put("content", "")
         }
         val end = minOf(offset + limit, total)
-        // 分段必须落在 UTF-8 字符边界上，否则客户端拼起来会得到半个字符
+        // 分段必须落在 UTF-8 字符边界上，否则客户端拼起来会得到半个字符。
+        // 注意 cut 可能等于 total（读到文件末尾），此时不能去读 bytes[cut]——会下标越界。
         var cut = end
-        while (cut > offset && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
+        while (cut > offset && cut < total && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
         val chunk = String(bytes, offset, cut - offset, Charsets.UTF_8)
         return JSONObject()
             .put("path", path)
@@ -299,19 +299,28 @@ internal class McpTools(
     private fun batchTaskAction(args: JSONObject): Any {
         val ids = requireIds(args, "ids")
         val action = requireText(args, "action")
-        if (action !in setOf("enable", "disable", "run", "stop")) {
-            throw McpToolException("action 只能是 enable、disable、run、stop，收到 \"$action\"")
+        // 面板 /tasks/batch/* 的契约（isValidTaskBatchRequest）：
+        //   动作只支持 enable / disable / delete / run；
+        //   run 是 POST，enable 与 disable 是 PUT，delete 是 DELETE。
+        // 请求体字段名是 task_ids（不是 ids）。这里照面板契约发，不要自造 "stop"。
+        val method = when (action) {
+            "run" -> "POST"
+            "enable", "disable" -> "PUT"
+            "delete" -> "DELETE"
+            else -> throw McpToolException("action 只能是 enable、disable、delete、run，收到 \"$action\"")
         }
-        val body = JSONObject().put("ids", JSONArray(ids))
-        return JSONObject().put("data", objectOf(call("POST", "/tasks/batch/$action", emptyMap(), body)))
+        if (action == "run" && ids.size > 10) throw McpToolException("run 一次最多 10 个任务")
+        val body = JSONObject().put("task_ids", JSONArray(ids))
+        return JSONObject().put("data", objectOf(call(method, "/tasks/batch/$action", emptyMap(), body)))
     }
 
     private fun batchSetTaskNotify(args: JSONObject): Any {
         val ids = requireIds(args, "ids")
-        val body = JSONObject().put("ids", JSONArray(ids))
-        listOf("notify_on_failure", "notify_on_success", "notify_on_abort").forEach { key ->
-            if (args.has(key)) body.put(key, args.optBoolean(key))
-        }
+        // 契约字段与 Go 侧 BatchSetNotify 一致：task_ids + notify_on_failure/success/abort
+        val body = JSONObject().put("task_ids", JSONArray(ids))
+        if (args.has("notify_on_failure")) body.put("notify_on_failure", args.optBoolean("notify_on_failure"))
+        if (args.has("notify_on_success")) body.put("notify_on_success", args.optBoolean("notify_on_success"))
+        if (args.has("notify_on_abort")) body.put("notify_on_abort", args.optBoolean("notify_on_abort"))
         return JSONObject().put("data", objectOf(call("PUT", "/tasks/batch/notify", emptyMap(), body)))
     }
 
@@ -369,19 +378,33 @@ internal class McpTools(
     }
 
     private fun renameScript(args: JSONObject): Any {
-        val body = JSONObject().put("path", requireText(args, "path")).put("new_name", requireText(args, "new_name"))
+        // 面板 renameScript 读的是 old_path（不是 path），见 LocalPanelStore.renameScript
+        val body = JSONObject().put("old_path", requireText(args, "path")).put("new_name", requireText(args, "new_name"))
         return JSONObject().put("data", objectOf(call("PUT", "/scripts/rename", emptyMap(), body)))
     }
 
     private fun moveScript(args: JSONObject): Any {
-        val body = JSONObject().put("path", requireText(args, "path")).put("target_dir", requireText(args, "target_dir"))
+        // 面板 moveScript 读的是 source_path + target_dir；根目录要用空串表示，
+        // 传 "." 会被 normalizeScriptPath 判成「包含无效段」（它只认空串或 "/"）。
+        val body = JSONObject()
+            .put("source_path", requireText(args, "path"))
+            .put("target_dir", scriptRootAlias(args.optString("target_dir")))
         return JSONObject().put("data", objectOf(call("PUT", "/scripts/move", emptyMap(), body)))
     }
 
     private fun copyScript(args: JSONObject): Any {
-        val body = JSONObject().put("path", requireText(args, "path")).put("target_dir", requireText(args, "target_dir"))
+        // 面板 copyScript 读的是 source_path + target_dir + new_name，根目录同样用空串。
+        val body = JSONObject()
+            .put("source_path", requireText(args, "path"))
+            .put("target_dir", scriptRootAlias(args.optString("target_dir")))
         args.optString("new_name").takeIf { it.isNotEmpty() }?.let { body.put("new_name", it) }
         return JSONObject().put("data", objectOf(call("POST", "/scripts/copy", emptyMap(), body)))
+    }
+
+    /** 把用户熟悉的 "." / "./" / "/" 统一成面板认的「脚本根目录」空串。 */
+    private fun scriptRootAlias(raw: String): String {
+        val value = raw.trim()
+        return if (value.isEmpty() || value == "." || value == "./" || value == "/") "" else value
     }
 
     private fun batchDeleteScripts(args: JSONObject): Any {
@@ -430,17 +453,24 @@ internal class McpTools(
     // ---- 执行代码实现 ------------------------------------------------------
 
     private fun executeExecTool(name: String, args: JSONObject): Any = when (name) {
-        "run_code" -> JSONObject().put(
-            "data",
-            objectOf(
-                call(
-                    "POST", "/scripts/run-code", emptyMap(),
-                    JSONObject().put("name", requireText(args, "name")).put("content", requireText(args, "content")),
-                ),
-            ),
-        )
+        "run_code" -> {
+            // 面板的 POST /scripts/run-code 读的是 {language, code}：语言由文件扩展名推不出来，
+            // 这里按 name 的扩展名映射（.js/.ts/.sh/.go，其余当 python），与 Go 侧 run_code 同义。
+            val fileName = requireText(args, "name")
+            val language = when (fileName.substringAfterLast('.', "").lowercase()) {
+                "js", "mjs" -> "javascript"
+                "ts" -> "typescript"
+                "sh", "bash" -> "shell"
+                "go" -> "go"
+                else -> "python"
+            }
+            val body = JSONObject().put("language", language).put("code", requireText(args, "content"))
+            JSONObject().put("data", objectOf(call("POST", "/scripts/run-code", emptyMap(), body)))
+        }
         "run_script" -> {
-            val body = JSONObject().put("name", requireText(args, "path"))
+            // 面板 runScript 读的是 path（不是 name）：见 LocalPanelStore.runScript
+            //   val path = cleanScriptPath(json.optString("path", "script.py"))
+            val body = JSONObject().put("path", requireText(args, "path"))
             args.optString("args").takeIf { it.isNotEmpty() }?.let { body.put("args", it) }
             JSONObject().put("data", objectOf(call("POST", "/scripts/run", emptyMap(), body)))
         }

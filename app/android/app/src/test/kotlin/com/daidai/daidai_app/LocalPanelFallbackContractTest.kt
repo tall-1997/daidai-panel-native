@@ -496,6 +496,96 @@ class LocalPanelFallbackContractTest {
         assertTrue(LocalPanelStore.shouldWriteEnvValue(""))
     }
     @Test
+    fun `json body is read for put and delete too`() {
+        // 回归：readUtf8JsonBody 曾经卡死 `method != POST -> null`，导致 22 处 PUT/DELETE
+        // handler 读不到 body——最严重的是「2FA 一旦开启就永远关不掉」
+        // （DELETE /security/2fa 的 code 读不到，一直回「请输入当前验证码」）。
+        // 这里用最小 IHTTPSession 桩锁住：只要带 JSON content-type 与 content-length，
+        // POST / PUT / DELETE 都必须读到同一个 body。
+        val payload = """{"code":"123456"}"""
+        for (method in listOf("POST", "PUT", "DELETE", "PATCH")) {
+            val session = StubSession(method, payload)
+            assertEquals(
+                "method=$method 必须能读到 JSON body",
+                payload,
+                LocalPanelStore.readUtf8JsonBody(session),
+            )
+        }
+        // 非 JSON 一律不读（表单/文件上传走另一条路径）
+        val form = StubSession("PUT", payload, contentType = "application/x-www-form-urlencoded")
+        assertEquals(null, LocalPanelStore.readUtf8JsonBody(form))
+        // 空 body 与超长 body 也不读
+        assertEquals(null, LocalPanelStore.readUtf8JsonBody(StubSession("PUT", "")))
+        assertEquals(
+            null,
+            LocalPanelStore.readUtf8JsonBody(StubSession("PUT", "x", contentLengthOverride = "999999999")),
+        )
+    }
+
+    /** 只实现 readUtf8JsonBody 用到的部分：method / headers / inputStream。 */
+    private class StubSession(
+        methodName: String,
+        body: String,
+        contentType: String = "application/json",
+        contentLengthOverride: String? = null,
+    ) : NanoHTTPD.IHTTPSession {
+        private val methodValue = NanoHTTPD.Method.valueOf(methodName)
+        private val bodyBytes = body.toByteArray(Charsets.UTF_8)
+        private val headerMap: MutableMap<String, String> = HashMap<String, String>().apply {
+            put("content-type", contentType)
+            put("content-length", contentLengthOverride ?: bodyBytes.size.toString())
+        }
+
+        override fun execute() = Unit
+        override fun getCookies(): fi.iki.elonen.NanoHTTPD.CookieHandler? = null
+        override fun getHeaders(): MutableMap<String, String> = headerMap
+        override fun getInputStream(): java.io.InputStream = bodyBytes.inputStream()
+        override fun getMethod(): NanoHTTPD.Method = methodValue
+        override fun getParms(): MutableMap<String, String> = HashMap()
+        override fun getParameters(): MutableMap<String, MutableList<String>> = HashMap()
+        override fun getQueryParameterString(): String = ""
+        override fun getUri(): String = "/api/v1/test"
+        override fun parseBody(files: MutableMap<String, String>) {
+            files["postData"] = bodyBytes.toString(Charsets.UTF_8)
+        }
+        override fun getRemoteIpAddress(): String = "127.0.0.1"
+        override fun getRemoteHostName(): String = "127.0.0.1"
+    }
+
+    @Test
+    fun `batch task routes reject unknown actions but accept the four documented ones`() {
+        // 契约（contracts/backend-api-mobile.json）要求 POST /tasks/batch/run 与
+        // PUT /tasks/batch/{enable,disable}、DELETE /tasks/batch/delete。
+        // notify 走单独分支（batchSetTaskNotify），不经这个校验函数。
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.POST, "/tasks/batch/run", "run"))
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/enable", "enable"))
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/disable", "disable"))
+        assertTrue(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.DELETE, "/tasks/batch/delete", "delete"))
+        // 方法不对要拒绝（run 必须是 POST，enable 必须是 PUT）
+        assertFalse(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/run", "run"))
+        assertFalse(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.POST, "/tasks/batch/enable", "enable"))
+        // 自造的 stop 不是合法动作
+        assertFalse(LocalPanelStore.isValidTaskBatchRequest(NanoHTTPD.Method.PUT, "/tasks/batch/stop", "stop"))
+    }
+
+    @Test
+    fun `script root alias is accepted for copy and move targets`() {
+        // 面板 normalizeScriptPath 只把空串与 "/" 当脚本根目录；用户熟悉的 "." 传进去会被
+        // 判成「脚本路径包含无效段」。MCP 层必须把 "." 归一成空串。
+        assertEquals("", LocalPanelStore.normalizeScriptPath("", allowRootAlias = true))
+        assertEquals("", LocalPanelStore.normalizeScriptPath("/", allowRootAlias = true))
+        assertEquals("demo", LocalPanelStore.normalizeScriptPath("demo", allowRootAlias = true))
+        // 没有 allowRootAlias 时空串是错误
+        var threw = false
+        try {
+            LocalPanelStore.normalizeScriptPath("", allowRootAlias = false)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("空路径在非根别名模式下必须抛错", threw)
+    }
+
+    @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf(".", "subscription-1"))

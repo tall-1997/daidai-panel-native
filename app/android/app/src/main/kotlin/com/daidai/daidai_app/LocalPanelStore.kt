@@ -123,6 +123,25 @@ class LocalPanelStore(
         }
 
         /**
+         * 解析 `a=1&b=2` 形式的 query 串（值做 URL 解码，重复键取最后一个）。
+         *
+         * 放在 companion object 里：MCP 的回放会话是嵌套类，访问不到外层的私有实例方法。
+         */
+        internal fun parseReplayQuery(query: String): MutableMap<String, String> {
+            val result = HashMap<String, String>()
+            if (query.isEmpty()) return result
+            for (pair in query.split('&')) {
+                if (pair.isEmpty()) continue
+                val rawKey = pair.substringBefore('=')
+                val rawValue = pair.substringAfter('=', "")
+                val key = runCatching { java.net.URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
+                val value = runCatching { java.net.URLDecoder.decode(rawValue, "UTF-8") }.getOrDefault(rawValue)
+                if (key.isNotEmpty()) result[key] = value
+            }
+            return result
+        }
+
+        /**
          * 环境变量在 API 响应里该显示什么值。
          *
          * 只有显式标记 secret 的行才遮蔽（与 Go 面板同一契约）：普通变量必须回明文，
@@ -431,7 +450,12 @@ class LocalPanelStore(
 
         internal fun readUtf8JsonBody(session: NanoHTTPD.IHTTPSession): String? {
             val contentType = session.headers["content-type"]?.lowercase().orEmpty()
-            if (session.method != NanoHTTPD.Method.POST || "application/json" !in contentType) return null
+            // 只按「是不是 JSON + 有没有 body」判断，不能限定 POST。
+            // 面板里有 22 处 PUT / DELETE handler 都读 JSON body（改密码、改用户名、更新用户/任务/
+            // 环境变量/通知、关闭两步验证……），原来这里卡了 `method != POST` 直接返回 null，
+            // 这些请求一律被当成空 body，表现为「请输入当前验证码」「参数不能为空」这类莫名其妙的报错，
+            // 最严重的是 2FA 一旦开启就永远关不掉（DELETE /security/2fa 的 code 读不到）。
+            if ("application/json" !in contentType) return null
             val contentLength = session.headers["content-length"]?.trim()?.toLongOrNull() ?: return null
             if (contentLength <= 0L || contentLength > MAX_JSON_BODY_BYTES) return null
             return try {
@@ -1045,6 +1069,8 @@ class LocalPanelStore(
             session.method == NanoHTTPD.Method.POST && uri == "/api/auth/avatar" -> authenticated(session) { userId -> uploadAvatar(session, userId) }
             session.method == NanoHTTPD.Method.DELETE && uri == "/api/auth/avatar" -> authenticated(session) { userId -> deleteAvatar(userId) }
             session.method == NanoHTTPD.Method.GET && uri == "/api/auth/avatar/file" -> authenticated(session) { userId -> serveAvatar(userId) }
+            session.method == NanoHTTPD.Method.POST && uri == "/api/auth/passkey/login/begin" -> passkeyUnsupported()
+            session.method == NanoHTTPD.Method.POST && uri == "/api/auth/passkey/login/finish" -> passkeyUnsupported()
             session.method == NanoHTTPD.Method.GET && uri == "/api/auth/preferences" ->
                 authenticated(session) { userId -> getUserPreferences(userId) }
             session.method == NanoHTTPD.Method.PUT && uri == "/api/auth/preferences" ->
@@ -1053,10 +1079,28 @@ class LocalPanelStore(
         }
     }
 
+    /**
+     * 通行密钥相关接口的统一回应：本机版不支持。
+     *
+     * 用 501 Not Implemented + 稳定错误码 `passkey_unsupported`，而不是笼统的 404：
+     * 网页端与 APP 能据此显示「本机版不支持通行密钥，请改用密码登录」，
+     * 用户不会以为是自己点错了。真正的 WebAuthn 需要 CBOR/COSE 解析与 ES256/RS256 验签，
+     * 不在本机版范围内（Go 面板有完整实现）。
+     */
+    private fun passkeyUnsupported(): NanoHTTPD.Response = error(
+        NanoHTTPD.Response.Status.NOT_IMPLEMENTED,
+        "本机版不支持通行密钥（WebAuthn），请使用密码登录",
+        JSONObject().put("code", "passkey_unsupported").put("supported", false),
+    )
+
     fun serveSecurity(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val uri = normalizeApiPath(session.uri)
         val tail = uri.removePrefix("/api/security/")
         val parts = tail.split('/').filter(String::isNotBlank)
+        // 通行密钥（WebAuthn）不在本机版支持范围内：它需要完整 CBOR/COSE 解析与签名校验，
+        // 本机版没有实现。这里显式回 501 + 稳定错误码，而不是让它落到「认证接口不存在」这种
+        // 含糊的 404 —— 网页端据此能给出「本机版不支持」的准确提示，而不是让用户反复重试。
+        if (uri.startsWith("/api/security/passkeys")) return passkeyUnsupported()
         if (isSelfServiceSecurityRoute(session.method, uri)) {
             return authenticated(session) {
                 when {
@@ -5630,11 +5674,58 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         }
     }
 
+    /**
+     * 批量设置任务通知开关（`PUT /tasks/batch/notify`，issue #149）。
+     *
+     * 与 Go 侧 `TaskHandler.BatchSetNotify` 逐条对齐：
+     *  - 三个开关用「有没有这个键」区分「没传」与「传了 false」，false 也是一次有效修改；
+     *  - `all=true` 时改全部任务，否则必须给 `task_ids`；
+     *  - 至少设置一项，否则 400；
+     *  - 一个任务都没命中时回 404，不能用 200 表达「全军覆没」。
+     */
+    private fun batchSetTaskNotify(json: JSONObject): NanoHTTPD.Response {
+        val values = ContentValues()
+        var switches = 0
+        for (key in listOf("notify_on_failure", "notify_on_success", "notify_on_abort")) {
+            if (json.has(key) && !json.isNull(key)) {
+                values.put(key, if (json.optBoolean(key)) 1 else 0)
+                switches++
+            }
+        }
+        if (switches == 0) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "请至少设置一项通知开关")
+        values.put("updated_at", Instant.now().toString())
+
+        val all = json.optBoolean("all", false)
+        val ids = json.optJSONArray("task_ids")
+        val affected = if (all) {
+            writableDatabase.update("tasks", values, null, null)
+        } else {
+            if (ids == null || ids.length() == 0) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "请先选择任务")
+            val placeholders = List(ids.length()) { "?" }.joinToString(",")
+            val args = Array(ids.length()) { ids.optLong(it).toString() }
+            writableDatabase.update("tasks", values, "id IN ($placeholders)", args)
+        }
+        if (affected == 0) return error(NanoHTTPD.Response.Status.NOT_FOUND, "没有找到要修改的任务")
+        return ok(
+            JSONObject()
+                .put("message", "已更新 $affected 个任务的通知设置")
+                .put("success_count", affected),
+        )
+    }
+
     private fun serveTaskBatch(
         session: NanoHTTPD.IHTTPSession,
         action: String?
     ): NanoHTTPD.Response {
         val normalizedPath = session.uri.removePrefix("/api/v1").removePrefix("/api").trimEnd('/')
+        // notify 是批量设置三个通知开关（issue #149，契约要求 PUT /tasks/batch/notify），
+        // 与 enable/disable/delete/run 走同一组路由但语义不同，单独分派。
+        if (action == "notify") {
+            if (session.method != NanoHTTPD.Method.PUT) {
+                return error(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, "批量设置通知只接受 PUT")
+            }
+            return batchSetTaskNotify(body(session))
+        }
         if (action !in setOf("enable", "disable", "delete", "run")) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "批量任务操作无效")
         if (!isValidTaskBatchRequest(session.method, normalizedPath, action)) return error(NanoHTTPD.Response.Status.METHOD_NOT_ALLOWED, "批量任务操作方法或路径无效")
         val json = body(session)
@@ -7285,28 +7376,40 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
     private class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
-    /** 只读 MCP 回放用的最小 IHTTPSession 实现：带方法、URI、头与已读好的请求体。 */
+    /**
+     * 只读 MCP 回放用的最小 IHTTPSession 实现：带方法、URI、头与已读好的请求体。
+     *
+     * ⚠️ parms 必须真的从 query 串解析出来：面板里大量 handler 是
+     * `scriptContent(session.parms["path"].orEmpty())` 这样直接读 parms 的
+     * （NanoHTTPD 在真实请求里会替它解析好）。回放时如果给空表，
+     * 这些接口会一律报「脚本路径不能为空」。
+     */
     private class ReplaySession(
         private val httpMethod: String,
         private val requestUri: String,
         private val requestHeaders: MutableMap<String, String>,
         private val rawBody: String,
     ) : NanoHTTPD.IHTTPSession {
-        private val emptyParms: MutableMap<String, String> = HashMap()
+        private val queryParms: MutableMap<String, String> =
+            LocalPanelStore.parseReplayQuery(requestUri.substringAfter('?', ""))
+        private val queryParameters: MutableMap<String, MutableList<String>> =
+            queryParms.entries.groupBy({ it.key }, { it.value })
+                .mapValues { (_, values) -> values.toMutableList() }
+                .toMutableMap()
+
         override fun execute() = Unit
         override fun getCookies(): fi.iki.elonen.NanoHTTPD.CookieHandler? = null
         override fun getHeaders(): MutableMap<String, String> = requestHeaders
         override fun getInputStream(): java.io.InputStream = rawBody.byteInputStream(Charsets.UTF_8)
         override fun getMethod(): NanoHTTPD.Method = runCatching { NanoHTTPD.Method.valueOf(httpMethod) }
             .getOrDefault(NanoHTTPD.Method.GET)
-        override fun getParms(): MutableMap<String, String> = emptyParms
-        override fun getParameters(): MutableMap<String, MutableList<String>> {
-            // 回放的路径已经带好了 query 串，需要参数的 handler 会自己解析 uri；
-            // 这里返回空表即可（MCP 工具走的接口都不读 parameters）。
-            return HashMap()
-        }
+        override fun getParms(): MutableMap<String, String> = queryParms
+        override fun getParameters(): MutableMap<String, MutableList<String>> = queryParameters
         override fun getQueryParameterString(): String = requestUri.substringAfter('?', "")
-        override fun getUri(): String = requestUri
+        // 真实 NanoHTTPD 会把 query 从 uri 里剥掉、只把路径给 handler：
+        // 面板的路由普遍写成 `normalizedUri == "/scripts/versions"` 这种精确比较，
+        // 回放时若把 `?path=x` 留在 uri 里，这些路由会全部落到「接口尚未实现」。
+        override fun getUri(): String = requestUri.substringBefore('?')
         override fun parseBody(files: MutableMap<String, String>) {
             files["postData"] = rawBody
         }
