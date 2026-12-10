@@ -98,6 +98,21 @@
 （`tar --strip-components=1`），代价是没有 `.git`、每次全量拉取。
 非 GitHub 仓库失败时，日志明确提示可改用 `https://github.com/owner/repo` 形式走归档下载。
 
+**真机验证（修复后）**：
+
+```
+pull: 200
+[ 10s] last_sync='2026-12-10T08:26:00.645Z' 已通过归档下载完成订阅拉取（无 .git，每次全量）
+
+=== 订阅日志 ===
+info  已通过归档下载完成订阅拉取（无 .git，每次全量）
+info  git 拉取失败，回退为下载 GitHub 归档: https://codeload.github.com/octocat/Hello-World/tar.gz/master
+warn  Pulling Git subscription ... fatal: unable to access '...': Failure when receiving data from the peer
+
+tree entry: {"key": "tb-sub", "children": [{"key": "tb-sub/README", "size": 13}]}
+RESULT: TARBALL FALLBACK WORKED
+```
+
 **根治方向**（未做，需要改动 rootfs）：在 rootfs 里换一个带 OpenSSL 后端的 git，
 或改用 libcurl 传输的精简 git。
 
