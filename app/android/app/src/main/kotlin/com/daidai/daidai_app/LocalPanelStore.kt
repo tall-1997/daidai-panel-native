@@ -218,8 +218,8 @@ class LocalPanelStore(
         private const val LOG_PERSIST_BATCH_SIZE = 16
         private const val MAX_JSON_BODY_BYTES = 16L * 1024 * 1024
         private const val MAX_AVATAR_BYTES = 5L * 1024 * 1024
-        private const val MAX_LOGIN_ATTEMPTS = 5
-        private const val LOGIN_LOCK_DURATION_SECONDS = 15 * 60L
+        internal const val MAX_LOGIN_ATTEMPTS = 5
+        internal const val LOGIN_LOCK_DURATION_SECONDS = 15 * 60L
         private const val OPEN_API_TOKEN_TTL_SECONDS = 24L * 60 * 60
         private const val ACCESS_TOKEN_TTL_SECONDS = 24L * 60 * 60
         private const val SCRIPT_TOKEN_TTL_SECONDS = 2L * 60 * 60
@@ -7717,7 +7717,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val password = json.optString("password")
         val ip = requestIp(session)
         if (checkLoginLock(ip, username)) {
-            return error(NanoHTTPD.Response.Status.UNAUTHORIZED, "登录失败次数过多，请稍后再试")
+            // 用 429 而不是 401：401 在这条路径上代表「账号或密码不对」，客户端会据此
+            // 提示用户重输密码；被锁定其实是「先别试了」，两者必须能区分。
+            // 与 Go 面板「请求过于频繁」的限流口径保持一致（那边也是 429）。
+            return error(
+                NanoHTTPD.Response.Status.TOO_MANY_REQUESTS,
+                "登录失败次数过多，请稍后再试",
+                JSONObject().put("code", "login_locked").put("retry_after_seconds", LOGIN_LOCK_DURATION_SECONDS),
+            )
         }
         val cursor = readableDatabase.query(
             "local_users",

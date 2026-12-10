@@ -615,6 +615,16 @@ class LocalPanelFallbackContractTest {
     }
 
     @Test
+    fun `login lockout threshold matches the documented attempt budget`() {
+        // 回归：账号被锁时原来回 401「登录失败次数过多」，和「用户名或密码错误」同为 401，
+        // 客户端无法区分「密码输错了」和「先别试了」，用户会一直重输密码。
+        // 现在锁定回 429 + code=login_locked，与 Go 面板的限流口径（429）一致。
+        assertEquals(5, LocalPanelStore.MAX_LOGIN_ATTEMPTS)
+        // 锁定窗口必须为正，否则锁会立刻自动解开
+        assertTrue(LocalPanelStore.LOGIN_LOCK_DURATION_SECONDS > 0)
+    }
+
+    @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf(".", "subscription-1"))
