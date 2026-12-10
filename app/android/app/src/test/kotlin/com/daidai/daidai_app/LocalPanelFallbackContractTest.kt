@@ -496,6 +496,63 @@ class LocalPanelFallbackContractTest {
         assertTrue(LocalPanelStore.shouldWriteEnvValue(""))
     }
     @Test
+    fun `json body is read for put and delete too`() {
+        // 回归：readUtf8JsonBody 曾经卡死 `method != POST -> null`，导致 22 处 PUT/DELETE
+        // handler 读不到 body——最严重的是「2FA 一旦开启就永远关不掉」
+        // （DELETE /security/2fa 的 code 读不到，一直回「请输入当前验证码」）。
+        // 这里用最小 IHTTPSession 桩锁住：只要带 JSON content-type 与 content-length，
+        // POST / PUT / DELETE 都必须读到同一个 body。
+        val payload = """{"code":"123456"}"""
+        for (method in listOf("POST", "PUT", "DELETE", "PATCH")) {
+            val session = StubSession(method, payload)
+            assertEquals(
+                "method=$method 必须能读到 JSON body",
+                payload,
+                LocalPanelStore.readUtf8JsonBody(session),
+            )
+        }
+        // 非 JSON 一律不读（表单/文件上传走另一条路径）
+        val form = StubSession("PUT", payload, contentType = "application/x-www-form-urlencoded")
+        assertEquals(null, LocalPanelStore.readUtf8JsonBody(form))
+        // 空 body 与超长 body 也不读
+        assertEquals(null, LocalPanelStore.readUtf8JsonBody(StubSession("PUT", "")))
+        assertEquals(
+            null,
+            LocalPanelStore.readUtf8JsonBody(StubSession("PUT", "x", contentLengthOverride = "999999999")),
+        )
+    }
+
+    /** 只实现 readUtf8JsonBody 用到的部分：method / headers / inputStream。 */
+    private class StubSession(
+        methodName: String,
+        body: String,
+        contentType: String = "application/json",
+        contentLengthOverride: String? = null,
+    ) : NanoHTTPD.IHTTPSession {
+        private val methodValue = NanoHTTPD.Method.valueOf(methodName)
+        private val bodyBytes = body.toByteArray(Charsets.UTF_8)
+        private val headerMap: MutableMap<String, String> = HashMap<String, String>().apply {
+            put("content-type", contentType)
+            put("content-length", contentLengthOverride ?: bodyBytes.size.toString())
+        }
+
+        override fun execute() = Unit
+        override fun getCookies(): fi.iki.elonen.NanoHTTPD.CookieHandler? = null
+        override fun getHeaders(): MutableMap<String, String> = headerMap
+        override fun getInputStream(): java.io.InputStream = bodyBytes.inputStream()
+        override fun getMethod(): NanoHTTPD.Method = methodValue
+        override fun getParms(): MutableMap<String, String> = HashMap()
+        override fun getParameters(): MutableMap<String, MutableList<String>> = HashMap()
+        override fun getQueryParameterString(): String = ""
+        override fun getUri(): String = "/api/v1/test"
+        override fun parseBody(files: MutableMap<String, String>) {
+            files["postData"] = bodyBytes.toString(Charsets.UTF_8)
+        }
+        override fun getRemoteIpAddress(): String = "127.0.0.1"
+        override fun getRemoteHostName(): String = "127.0.0.1"
+    }
+
+    @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf(".", "subscription-1"))

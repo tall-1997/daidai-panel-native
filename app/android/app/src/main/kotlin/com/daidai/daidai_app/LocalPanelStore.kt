@@ -431,7 +431,12 @@ class LocalPanelStore(
 
         internal fun readUtf8JsonBody(session: NanoHTTPD.IHTTPSession): String? {
             val contentType = session.headers["content-type"]?.lowercase().orEmpty()
-            if (session.method != NanoHTTPD.Method.POST || "application/json" !in contentType) return null
+            // 只按「是不是 JSON + 有没有 body」判断，不能限定 POST。
+            // 面板里有 22 处 PUT / DELETE handler 都读 JSON body（改密码、改用户名、更新用户/任务/
+            // 环境变量/通知、关闭两步验证……），原来这里卡了 `method != POST` 直接返回 null，
+            // 这些请求一律被当成空 body，表现为「请输入当前验证码」「参数不能为空」这类莫名其妙的报错，
+            // 最严重的是 2FA 一旦开启就永远关不掉（DELETE /security/2fa 的 code 读不到）。
+            if ("application/json" !in contentType) return null
             val contentLength = session.headers["content-length"]?.trim()?.toLongOrNull() ?: return null
             if (contentLength <= 0L || contentLength > MAX_JSON_BODY_BYTES) return null
             return try {
