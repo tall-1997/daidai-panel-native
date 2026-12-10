@@ -565,8 +565,12 @@ class LocalPanelHttpServer(
                 .start()
             val output = StringBuilder()
             val reader = Thread {
-                process.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { output.append(it).append('\n') }
+                // 超时分支会 destroyForcibly 关管道，读线程随之抛 InterruptedIOException；
+                // 线程内未捕获异常会直接杀掉 `:panel` 进程，这里必须吞掉。
+                runCatching {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { output.append(it).append('\n') }
+                    }
                 }
             }.also { it.start() }
             val finished = process.waitFor(5, TimeUnit.SECONDS)
