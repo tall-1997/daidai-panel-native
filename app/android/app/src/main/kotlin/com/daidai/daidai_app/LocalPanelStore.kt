@@ -123,6 +123,25 @@ class LocalPanelStore(
         }
 
         /**
+         * 解析 `a=1&b=2` 形式的 query 串（值做 URL 解码，重复键取最后一个）。
+         *
+         * 放在 companion object 里：MCP 的回放会话是嵌套类，访问不到外层的私有实例方法。
+         */
+        internal fun parseReplayQuery(query: String): MutableMap<String, String> {
+            val result = HashMap<String, String>()
+            if (query.isEmpty()) return result
+            for (pair in query.split('&')) {
+                if (pair.isEmpty()) continue
+                val rawKey = pair.substringBefore('=')
+                val rawValue = pair.substringAfter('=', "")
+                val key = runCatching { java.net.URLDecoder.decode(rawKey, "UTF-8") }.getOrDefault(rawKey)
+                val value = runCatching { java.net.URLDecoder.decode(rawValue, "UTF-8") }.getOrDefault(rawValue)
+                if (key.isNotEmpty()) result[key] = value
+            }
+            return result
+        }
+
+        /**
          * 环境变量在 API 响应里该显示什么值。
          *
          * 只有显式标记 secret 的行才遮蔽（与 Go 面板同一契约）：普通变量必须回明文，
@@ -7349,21 +7368,6 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         }
         override fun getRemoteIpAddress(): String = "127.0.0.1"
         override fun getRemoteHostName(): String = "127.0.0.1"
-    }
-
-    /** 解析 `a=1&b=2` 形式的 query 串（值做 URL 解码，重复键取最后一个）。 */
-    private fun parseReplayQuery(query: String): MutableMap<String, String> {
-        val result = HashMap<String, String>()
-        if (query.isEmpty()) return result
-        for (pair in query.split('&')) {
-            if (pair.isEmpty()) continue
-            val key = runCatching { java.net.URLDecoder.decode(pair.substringBefore('='), "UTF-8") }
-                .getOrDefault(pair.substringBefore('='))
-            val value = runCatching { java.net.URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8") }
-                .getOrDefault(pair.substringAfter('=', ""))
-            if (key.isNotEmpty()) result[key] = value
-        }
-        return result
     }
 
     /** 把 NanoHTTPD 响应体读成字符串（MCP 回放要把它们再解析一遍）。 */
