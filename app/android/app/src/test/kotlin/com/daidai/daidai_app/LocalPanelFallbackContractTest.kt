@@ -586,6 +586,35 @@ class LocalPanelFallbackContractTest {
     }
 
     @Test
+    fun `subscription type normalizes to the canonical hyphenated form`() {
+        // 回归：本机版早期把默认 type 写成 public-remote，而拉取逻辑只认 git-repo，
+        // 于是「不传 type 建出来的 Git 订阅」被当成单文件下载（真机实测：日志写着
+        // Downloaded N bytes to xxx.js，而用户建的是 git_repo 订阅且指定了 save_dir）。
+        // 规范值与 Go 的 model.SubTypeGitRepo / SubTypeSingleFile 一致。
+        assertEquals("git-repo", LocalPanelStore.normalizeSubscriptionType(null))
+        assertEquals("git-repo", LocalPanelStore.normalizeSubscriptionType(""))
+        assertEquals("git-repo", LocalPanelStore.normalizeSubscriptionType("git-repo"))
+        assertEquals("git-repo", LocalPanelStore.normalizeSubscriptionType("git_repo"))
+        assertEquals("git-repo", LocalPanelStore.normalizeSubscriptionType("public-remote"))
+        assertEquals("single-file", LocalPanelStore.normalizeSubscriptionType("single-file"))
+        assertEquals("single-file", LocalPanelStore.normalizeSubscriptionType("single_file"))
+    }
+
+    @Test
+    fun `git repo detection trusts the type and falls back to the url shape`() {
+        // 类型说是 Git 就是 Git
+        assertTrue(LocalPanelStore.isGitRepoSubscription("git-repo", "https://example.com/x"))
+        assertTrue(LocalPanelStore.isGitRepoSubscription("git_repo", "https://example.com/x"))
+        // 老数据 type 残留任意值时，按地址形态兜底
+        assertTrue(LocalPanelStore.isGitRepoSubscription("", "https://github.com/a/b.git"))
+        assertTrue(LocalPanelStore.isGitRepoSubscription(null, "git@github.com:a/b.git"))
+        assertTrue(LocalPanelStore.isGitRepoSubscription("public-remote", "ssh://git@host/repo"))
+        // 明确是单文件的不要误判成 Git（否则会去 git clone）
+        assertFalse(LocalPanelStore.isGitRepoSubscription("single-file", "https://example.com/sub.js"))
+        assertFalse(LocalPanelStore.isGitRepoSubscription("single-file", "https://example.com/a.json"))
+    }
+
+    @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf(".", "subscription-1"))
