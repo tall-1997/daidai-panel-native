@@ -7285,33 +7285,60 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
     private class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
-    /** 只读 MCP 回放用的最小 IHTTPSession 实现：带方法、URI、头与已读好的请求体。 */
+    /**
+     * 只读 MCP 回放用的最小 IHTTPSession 实现：带方法、URI、头与已读好的请求体。
+     *
+     * ⚠️ parms 必须真的从 query 串解析出来：面板里大量 handler 是
+     * `scriptContent(session.parms["path"].orEmpty())` 这样直接读 parms 的
+     * （NanoHTTPD 在真实请求里会替它解析好）。回放时如果给空表，
+     * 这些接口会一律报「脚本路径不能为空」。
+     */
     private class ReplaySession(
         private val httpMethod: String,
         private val requestUri: String,
         private val requestHeaders: MutableMap<String, String>,
         private val rawBody: String,
     ) : NanoHTTPD.IHTTPSession {
-        private val emptyParms: MutableMap<String, String> = HashMap()
+        private val queryParms: MutableMap<String, String> =
+            LocalPanelStore.parseReplayQuery(requestUri.substringAfter('?', ""))
+        private val queryParameters: MutableMap<String, MutableList<String>> =
+            queryParms.entries.groupBy({ it.key }, { it.value })
+                .mapValues { (_, values) -> values.toMutableList() }
+                .toMutableMap()
+
         override fun execute() = Unit
         override fun getCookies(): fi.iki.elonen.NanoHTTPD.CookieHandler? = null
         override fun getHeaders(): MutableMap<String, String> = requestHeaders
         override fun getInputStream(): java.io.InputStream = rawBody.byteInputStream(Charsets.UTF_8)
         override fun getMethod(): NanoHTTPD.Method = runCatching { NanoHTTPD.Method.valueOf(httpMethod) }
             .getOrDefault(NanoHTTPD.Method.GET)
-        override fun getParms(): MutableMap<String, String> = emptyParms
-        override fun getParameters(): MutableMap<String, MutableList<String>> {
-            // 回放的路径已经带好了 query 串，需要参数的 handler 会自己解析 uri；
-            // 这里返回空表即可（MCP 工具走的接口都不读 parameters）。
-            return HashMap()
-        }
+        override fun getParms(): MutableMap<String, String> = queryParms
+        override fun getParameters(): MutableMap<String, MutableList<String>> = queryParameters
         override fun getQueryParameterString(): String = requestUri.substringAfter('?', "")
-        override fun getUri(): String = requestUri
+        // 真实 NanoHTTPD 会把 query 从 uri 里剥掉、只把路径给 handler：
+        // 面板的路由普遍写成 `normalizedUri == "/scripts/versions"` 这种精确比较，
+        // 回放时若把 `?path=x` 留在 uri 里，这些路由会全部落到「接口尚未实现」。
+        override fun getUri(): String = requestUri.substringBefore('?')
         override fun parseBody(files: MutableMap<String, String>) {
             files["postData"] = rawBody
         }
         override fun getRemoteIpAddress(): String = "127.0.0.1"
         override fun getRemoteHostName(): String = "127.0.0.1"
+    }
+
+    /** 解析 `a=1&b=2` 形式的 query 串（值做 URL 解码，重复键取最后一个）。 */
+    private fun parseReplayQuery(query: String): MutableMap<String, String> {
+        val result = HashMap<String, String>()
+        if (query.isEmpty()) return result
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val key = runCatching { java.net.URLDecoder.decode(pair.substringBefore('='), "UTF-8") }
+                .getOrDefault(pair.substringBefore('='))
+            val value = runCatching { java.net.URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8") }
+                .getOrDefault(pair.substringAfter('=', ""))
+            if (key.isNotEmpty()) result[key] = value
+        }
+        return result
     }
 
     /** 把 NanoHTTPD 响应体读成字符串（MCP 回放要把它们再解析一遍）。 */
