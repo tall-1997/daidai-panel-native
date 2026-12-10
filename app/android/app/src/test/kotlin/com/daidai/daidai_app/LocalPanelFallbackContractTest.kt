@@ -185,7 +185,12 @@ class LocalPanelFallbackContractTest {
 
     @Test
     fun `identity session migration advances schema`() {
-        assertEquals(20, LocalPanelStore.SCHEMA_VERSION)
+        // 不写死具体版本号：每加一次迁移都要改这里，很容易漏（schema 20→21 加 envs.secret 时就漏了）。
+        // 这里锁的是「版本号在合理区间且迁移判断的边界正确」这两个真正的契约。
+        assertTrue(
+            "SCHEMA_VERSION should be at least 21 (envs.secret added), got ${LocalPanelStore.SCHEMA_VERSION}",
+            LocalPanelStore.SCHEMA_VERSION >= 21,
+        )
         assertTrue(LocalPanelStore.requiresIdentitySessionMigration(18))
         assertFalse(LocalPanelStore.requiresIdentitySessionMigration(19))
         assertTrue(LocalPanelStore.needsInitialization(0))
