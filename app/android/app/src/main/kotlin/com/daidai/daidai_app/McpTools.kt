@@ -211,9 +211,10 @@ internal class McpTools(
                 .put("next_offset", total).put("truncated", false).put("content", "")
         }
         val end = minOf(offset + limit, total)
-        // 分段必须落在 UTF-8 字符边界上，否则客户端拼起来会得到半个字符
+        // 分段必须落在 UTF-8 字符边界上，否则客户端拼起来会得到半个字符。
+        // 注意 cut 可能等于 total（读到文件末尾），此时不能去读 bytes[cut]——会下标越界。
         var cut = end
-        while (cut > offset && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
+        while (cut > offset && cut < total && (bytes[cut].toInt() and 0xC0) == 0x80) cut--
         val chunk = String(bytes, offset, cut - offset, Charsets.UTF_8)
         return JSONObject()
             .put("path", path)
@@ -298,24 +299,25 @@ internal class McpTools(
     private fun batchTaskAction(args: JSONObject): Any {
         val ids = requireIds(args, "ids")
         val action = requireText(args, "action")
-        // 面板 /tasks/batch/* 只支持 enable / disable / delete / run，且各动作绑定了独立的 HTTP 方法
-        // （run 与 enable 是 POST，disable 是 PUT，delete 是 DELETE）。这里照面板的契约发，
-        // 不要自造 "stop" 这种面板没有的动作。
+        // 面板 /tasks/batch/* 的契约（isValidTaskBatchRequest）：
+        //   动作只支持 enable / disable / delete / run；
+        //   run 是 POST，enable 与 disable 是 PUT，delete 是 DELETE。
+        // 请求体字段名是 task_ids（不是 ids）。这里照面板契约发，不要自造 "stop"。
         val method = when (action) {
-            "run", "enable" -> "POST"
-            "disable" -> "PUT"
+            "run" -> "POST"
+            "enable", "disable" -> "PUT"
             "delete" -> "DELETE"
             else -> throw McpToolException("action 只能是 enable、disable、delete、run，收到 \"$action\"")
         }
         if (action == "run" && ids.size > 10) throw McpToolException("run 一次最多 10 个任务")
-        val body = JSONObject().put("ids", JSONArray(ids))
+        val body = JSONObject().put("task_ids", JSONArray(ids))
         return JSONObject().put("data", objectOf(call(method, "/tasks/batch/$action", emptyMap(), body)))
     }
 
     private fun batchSetTaskNotify(args: JSONObject): Any {
         val ids = requireIds(args, "ids")
-        val body = JSONObject().put("ids", JSONArray(ids))
-        // 面板的批量字段是 notify_on_fail / notify_on_success / notify_on_abort（见 serveTaskBatch notify 分支）
+        // 面板的批量通知走 PUT /tasks/batch/notify，字段是 task_ids + notify_on_fail/success/abort
+        val body = JSONObject().put("task_ids", JSONArray(ids))
         if (args.has("notify_on_failure")) body.put("notify_on_fail", args.optBoolean("notify_on_failure"))
         if (args.has("notify_on_success")) body.put("notify_on_success", args.optBoolean("notify_on_success"))
         if (args.has("notify_on_abort")) body.put("notify_on_abort", args.optBoolean("notify_on_abort"))
@@ -376,17 +378,24 @@ internal class McpTools(
     }
 
     private fun renameScript(args: JSONObject): Any {
-        val body = JSONObject().put("path", requireText(args, "path")).put("new_name", requireText(args, "new_name"))
+        // 面板 renameScript 读的是 old_path（不是 path），见 LocalPanelStore.renameScript
+        val body = JSONObject().put("old_path", requireText(args, "path")).put("new_name", requireText(args, "new_name"))
         return JSONObject().put("data", objectOf(call("PUT", "/scripts/rename", emptyMap(), body)))
     }
 
     private fun moveScript(args: JSONObject): Any {
-        val body = JSONObject().put("path", requireText(args, "path")).put("target_dir", requireText(args, "target_dir"))
+        // 面板 moveScript 读的是 source_path + target_dir
+        val body = JSONObject()
+            .put("source_path", requireText(args, "path"))
+            .put("target_dir", args.optString("target_dir").ifBlank { "." })
         return JSONObject().put("data", objectOf(call("PUT", "/scripts/move", emptyMap(), body)))
     }
 
     private fun copyScript(args: JSONObject): Any {
-        val body = JSONObject().put("path", requireText(args, "path")).put("target_dir", requireText(args, "target_dir"))
+        // 面板 copyScript 读的是 source_path + target_dir + new_name
+        val body = JSONObject()
+            .put("source_path", requireText(args, "path"))
+            .put("target_dir", args.optString("target_dir").ifBlank { "." })
         args.optString("new_name").takeIf { it.isNotEmpty() }?.let { body.put("new_name", it) }
         return JSONObject().put("data", objectOf(call("POST", "/scripts/copy", emptyMap(), body)))
     }
