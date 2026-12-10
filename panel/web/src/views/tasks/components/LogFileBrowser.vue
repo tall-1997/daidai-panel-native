@@ -251,7 +251,7 @@ function handleClose() {
   <el-dialog
     :model-value="visible"
     :title="`日志文件 - ${taskName}`"
-    width="1200px"
+    width="min(1200px, 92vw)"
     class="task-log-files-dialog"
     :fullscreen="dialogFullscreen"
     :lock-scroll="false"
@@ -288,7 +288,7 @@ function handleClose() {
           >
             <div class="file-info">
               <el-icon><Document /></el-icon>
-              <span class="file-name">{{ file.filename }}</span>
+              <span class="file-name" :title="file.filename">{{ file.filename }}</span>
             </div>
             <div class="file-actions">
               <span class="file-size">{{ formatBytes(file.size) }}</span>
@@ -318,7 +318,7 @@ function handleClose() {
 
       <div class="file-content" v-loading="contentLoading">
         <div v-if="!selectedFile" class="content-placeholder">
-          <el-icon :size="48" color="var(--el-text-color-placeholder)"><Document /></el-icon>
+          <el-icon :size="48" color="var(--dd-text-3)"><Document /></el-icon>
           <span>选择文件查看内容</span>
         </div>
         <pre v-else ref="contentTextRef" class="content-text dd-log-surface" v-html="renderedFileHtml || '(空文件)'"></pre>
@@ -365,7 +365,7 @@ function handleClose() {
 
 .file-list-summary {
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
 }
 
 .file-list {
@@ -373,7 +373,7 @@ function handleClose() {
   width: 100%;
   flex: 1;
   min-height: 0;
-  border: 1px solid var(--el-border-color);
+  border: 1px solid var(--dd-border-strong);
   // 文件列表容器 → surface 档（自身是滚动容器，内部行会被圆角裁掉，不会溢出到角外）
   border-radius: var(--dd-radius-surface);
   overflow-y: auto;
@@ -385,16 +385,17 @@ function handleClose() {
   align-items: center;
   padding: 10px 12px;
   cursor: pointer;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  transition: background 0.2s;
+  // 列表项分隔线走 --dd-divider，避免素白 clean 下外框透明导致行线隐身
+  border-bottom: 1px solid var(--dd-divider, var(--dd-border));
+  transition: background-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
     background: var(--el-fill-color-light);
   }
 
   &.active {
-    background: var(--el-color-primary-light-9);
-    border-left: 3px solid var(--el-color-primary);
+    background: color-mix(in srgb, var(--dd-accent) 10%, var(--dd-surface-solid));
+    border-left: 3px solid var(--dd-accent);
   }
 
   &:last-child {
@@ -422,16 +423,21 @@ function handleClose() {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+
+  // 间距统一交给 flex gap，清掉 EP 默认相邻按钮 12px 左外边距，释放文件名展示空间
+  :deep(.el-button + .el-button) {
+    margin-left: 0;
+  }
 }
 
 .file-size {
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
 }
 
 .file-content {
   flex: 1;
-  border: 1px solid var(--el-border-color);
+  border: 1px solid var(--dd-border-strong);
   // 日志正文面板 → surface 档
   border-radius: var(--dd-radius-surface);
   overflow: hidden;
@@ -445,7 +451,7 @@ function handleClose() {
   align-items: center;
   justify-content: center;
   height: 100%;
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
   gap: 12px;
 }
 
@@ -470,7 +476,14 @@ function handleClose() {
 .empty-hint {
   padding: 40px 20px;
   text-align: center;
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
+}
+
+// 中窄屏收窄左侧文件列表栏宽至 240px，给右侧日志正文留足可读宽度
+@media (max-width: 960px) {
+  .file-list-pane {
+    width: 240px;
+  }
 }
 
 @media (max-width: 768px) {

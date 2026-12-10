@@ -67,7 +67,52 @@ var upstreamV340RouteDescriptors = map[string]RouteDescriptor{
 	"PUT /api/wecom/triggers/:id": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/put_api_wecom_triggers_id"},
 }
 
+
+// upstreamV407RouteDescriptors 是上游 v4.0.7 新增路由的契约描述。
+// v4.0 的界面焕新带来「需要关注」「调度时间轴」「健康画像」「后台进程」「通行密钥」「更新包上传」等接口，
+// 以及安全开关；每个接口都有 /api 与 /api/v1 两种前缀。
+var upstreamV407RouteDescriptors = map[string]RouteDescriptor{
+	"DELETE /api/security/passkeys/:id": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/delete_api_security_passkeys_id"},
+	"DELETE /api/v1/security/passkeys/:id": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/delete_api_v1_security_passkeys_id"},
+	"GET /api/security/passkeys": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_security_passkeys"},
+	"GET /api/system/attention": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_system_attention"},
+	"GET /api/system/processes": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_system_processes"},
+	"GET /api/tasks/:id/health": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_tasks_id_health"},
+	"GET /api/tasks/recent-runs": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_tasks_recent-runs"},
+	"GET /api/tasks/running": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_tasks_running"},
+	"GET /api/tasks/upcoming": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_tasks_upcoming"},
+	"GET /api/v1/security/passkeys": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_security_passkeys"},
+	"GET /api/v1/system/attention": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_system_attention"},
+	"GET /api/v1/system/processes": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_system_processes"},
+	"GET /api/v1/tasks/:id/health": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_tasks_id_health"},
+	"GET /api/v1/tasks/recent-runs": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_tasks_recent-runs"},
+	"GET /api/v1/tasks/running": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_tasks_running"},
+	"GET /api/v1/tasks/upcoming": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/get_api_v1_tasks_upcoming"},
+	"POST /api/auth/passkey/login/begin": {AuthContract: "public", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_auth_passkey_login_begin"},
+	"POST /api/auth/passkey/login/finish": {AuthContract: "public", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_auth_passkey_login_finish"},
+	"POST /api/security/passkeys/register/begin": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_security_passkeys_register_begin"},
+	"POST /api/security/passkeys/register/finish": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_security_passkeys_register_finish"},
+	"POST /api/system/attention/read": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_system_attention_read"},
+	"POST /api/system/processes/kill": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_system_processes_kill"},
+	"POST /api/system/update/upload": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_system_update_upload"},
+	"POST /api/v1/auth/passkey/login/begin": {AuthContract: "public", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_auth_passkey_login_begin"},
+	"POST /api/v1/auth/passkey/login/finish": {AuthContract: "public", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_auth_passkey_login_finish"},
+	"POST /api/v1/security/passkeys/register/begin": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_security_passkeys_register_begin"},
+	"POST /api/v1/security/passkeys/register/finish": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_security_passkeys_register_finish"},
+	"POST /api/v1/system/attention/read": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_system_attention_read"},
+	"POST /api/v1/system/processes/kill": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_system_processes_kill"},
+	"POST /api/v1/system/update/upload": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/post_api_v1_system_update_upload"},
+	"PUT /api/security/passkeys/:id": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/put_api_security_passkeys_id"},
+	"PUT /api/system/security-switches": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/put_api_system_security-switches"},
+	"PUT /api/v1/security/passkeys/:id": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/put_api_v1_security_passkeys_id"},
+	"PUT /api/v1/system/security-switches": {AuthContract: "jwt", StreamContract: "none", TestCase: "TestMobileRouteContract/put_api_v1_system_security-switches"},
+}
+
 func init() {
+	for key, value := range upstreamV407RouteDescriptors {
+		explicitRouteDescriptors[key] = value
+	}
+
 	for key, descriptor := range upstreamV340RouteDescriptors {
 		if _, exists := explicitRouteDescriptors[key]; !exists {
 			explicitRouteDescriptors[key] = descriptor

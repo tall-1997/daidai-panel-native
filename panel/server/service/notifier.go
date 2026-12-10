@@ -286,7 +286,7 @@ func sendToChannel(ch model.NotifyChannel, title, content string, context map[st
 	case "serverchan":
 		err = sendServerchan(cfg, title, content)
 	case "feishu":
-		err = sendFeishu(cfg, title, content)
+		err = sendFeishuWithFormat(cfg, title, content, contentType)
 	case "gotify":
 		err = sendGotify(cfg, title, content)
 	case "pushdeer":
@@ -545,14 +545,20 @@ func sendEmailWithFormat(cfg map[string]string, title, content, format string) e
 	addr := net.JoinHostPort(host, port)
 	auth := smtp.PlainAuth("", user, pass, host)
 
+	// 邮件头的值里不能有换行：标题（可能来自任务名、脚本调用通知接口时传的 title）、发件人、收件人里混进 \r\n，
+	// 就能在报文里伪造新的头（如 Bcc 把通知抄送给别人），甚至提前结束头部改写正文。统一换成空格。
+	// 只改拼进报文头的这三个值；MAIL FROM / RCPT TO 用的 from、recipients 不动（net/smtp 自己会拒绝带换行的地址）。
+	headerValue := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+	headerFrom, headerTo, headerSubject := headerValue.Replace(from), headerValue.Replace(to), headerValue.Replace(title)
+
 	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
-		from, to, title, content)
+		headerFrom, headerTo, headerSubject, content)
 	if format == NotifyContentHTML {
 		// 只有调用方声明了 html 才发 text/html；text / markdown / 未声明都保持上面的纯文本报文，逐字节不变。
 		// 必须带 MIME-Version，否则部分客户端不认 Content-Type、照样显示源码；
 		// 正文用 quoted-printable，避免压缩成一行的 HTML 超过 SMTP 单行 998 字节被拒收。
 		msg = fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n%s",
-			from, to, title, encodeNotifyQuotedPrintable(content))
+			headerFrom, headerTo, headerSubject, encodeNotifyQuotedPrintable(content))
 	}
 
 	if smtpImplicitSSLEnabled(cfg, port) {
@@ -1429,14 +1435,74 @@ func sendServerchan(cfg map[string]string, title, content string) error {
 }
 
 func sendFeishu(cfg map[string]string, title, content string) error {
+	return sendFeishuWithFormat(cfg, title, content, "")
+}
+
+// sendFeishuWithFormat 按渠道配置的 msg_type 发飞书机器人消息（issue #172）：
+//   - text（默认，含老渠道没有这个键、未知值）：报文与改动前逐字节一致；
+//   - post：富文本，标题单独加粗，正文按行拆成段落；
+//   - interactive：卡片，标题放在彩色标题栏里。
+//
+// 与钉钉不同，调用方声明的格式（issue #135）不覆盖消息类型——飞书的类型是用户在渠道里挑的样式；
+// 格式只决定卡片正文用 plain_text 还是 lark_md。html 在进来之前已经转成纯文本、格式为空。
+func sendFeishuWithFormat(cfg map[string]string, title, content, format string) error {
 	webhook := cfg["webhook"]
 	if webhook == "" {
 		return fmt.Errorf("飞书 Webhook URL 为空")
 	}
-	body := map[string]interface{}{
-		"msg_type": "text",
-		"content":  map[string]string{"text": fmt.Sprintf("%s\n%s", title, content)},
+
+	var body map[string]interface{}
+	switch strings.ToLower(strings.TrimSpace(cfg["msg_type"])) {
+	case "post":
+		// 正文按行拆成段落：先把 \r\n 归一成 \n，空行也保留成一个空段落，排版与原文一致
+		lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+		paragraphs := make([][]map[string]string, 0, len(lines))
+		for _, line := range lines {
+			paragraphs = append(paragraphs, []map[string]string{{"tag": "text", "text": line}})
+		}
+		body = map[string]interface{}{
+			"msg_type": "post",
+			"content": map[string]interface{}{
+				"post": map[string]interface{}{
+					"zh_cn": map[string]interface{}{
+						"title":   title,
+						"content": paragraphs,
+					},
+				},
+			},
+		}
+	case "interactive":
+		// 默认 plain_text：脚本输出里的 *、<、[ 不会被飞书当成 markdown 误渲染；调用方明确声明 markdown 才用 lark_md
+		textTag := "plain_text"
+		if format == NotifyContentMarkdown {
+			textTag = "lark_md"
+		}
+		// 卡片标题栏不能为空，空标题兜底成「通知」
+		cardTitle := title
+		if strings.TrimSpace(cardTitle) == "" {
+			cardTitle = "通知"
+		}
+		body = map[string]interface{}{
+			"msg_type": "interactive",
+			"card": map[string]interface{}{
+				"config": map[string]interface{}{"wide_screen_mode": true},
+				"header": map[string]interface{}{
+					"title":    map[string]string{"tag": "plain_text", "content": cardTitle},
+					"template": "blue",
+				},
+				"elements": []map[string]interface{}{
+					{"tag": "div", "text": map[string]string{"tag": textTag, "content": content}},
+				},
+			},
+		}
+	default:
+		// text 与未知值：保持老报文不变（notifier_legacy_payload_test.go 锁着它）
+		body = map[string]interface{}{
+			"msg_type": "text",
+			"content":  map[string]string{"text": fmt.Sprintf("%s\n%s", title, content)},
+		}
 	}
+	// 三种消息类型都支持加签：timestamp / sign 放在报文顶层，算法不变
 	if secret := cfg["secret"]; secret != "" {
 		timestamp := time.Now().Unix()
 		stringToSign := fmt.Sprintf("%d\n%s", timestamp, secret)
@@ -1553,25 +1619,42 @@ func sendIgot(cfg map[string]string, title, content string) error {
 	return httpPost(apiURL, body, nil)
 }
 
+// qmsgSendURL 是 Qmsg 3.0 的发送接口前缀（后面直接拼 Key）。做成变量只为了测试能指到 httptest。
+//
+// issue #179：旧接口 /send/{key}、/group/{key} 已返回「该接口即将废弃」，而且旧 /group 接口
+// 不认群号参数，用户选了群发、填了群号，消息照样进私聊。3.0 统一走 /v3/send/{key}，
+// 私聊发给 Key 绑定的 QQ，群发靠 group=<群号>（群要先在 Qmsg 控制台添加并绑定）。
+var qmsgSendURL = "https://qmsg.zendee.cn/v3/send/"
+
+// qmsgMaxMsgRunes 是 Qmsg 3.0 对 msg 的长度上限（按字符算）。
+const qmsgMaxMsgRunes = 1800
+
 func sendQmsg(cfg map[string]string, title, content string) error {
 	key := strings.TrimSpace(cfg["key"])
 	if key == "" {
 		return fmt.Errorf("Qmsg Key 为空")
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(cfg["mode"]))
-	path := "send"
-	if mode == "group" {
-		path = "group"
+	msg := fmt.Sprintf("%s\n%s", title, content)
+	// 超长按字符截断而不是按字节：按字节切会把中文切成半个字，整条消息被对端判成非法编码。
+	if runes := []rune(msg); len(runes) > qmsgMaxMsgRunes {
+		msg = string(runes[:qmsgMaxMsgRunes])
 	}
 
-	apiURL := fmt.Sprintf("https://qmsg.zendee.cn/%s/%s", path, key)
 	form := url.Values{}
-	form.Set("msg", fmt.Sprintf("%s\n%s", title, content))
-	if qq := strings.TrimSpace(cfg["qq"]); qq != "" {
-		form.Set("qq", qq)
+	form.Set("msg", msg)
+	// 配置键名沿用旧的 qq，不改名：已经存下来的渠道配置不用迁移就能直接用。
+	// 私聊模式不再传 qq —— 3.0 没有这个参数，消息固定发给 Key 绑定的 QQ。
+	if strings.ToLower(strings.TrimSpace(cfg["mode"])) == "group" {
+		group := strings.TrimSpace(cfg["qq"])
+		if group == "" {
+			// 不填群号时 3.0 会把消息发进私聊，正是 #179 用户看到的「选了群发却收到私聊」，宁可直接报错。
+			return fmt.Errorf("群发模式需要填写 QQ 群号")
+		}
+		form.Set("group", group)
 	}
 
+	apiURL := qmsgSendURL + url.PathEscape(key)
 	req, err := http.NewRequest(http.MethodPost, apiURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
@@ -1586,19 +1669,35 @@ func sendQmsg(cfg map[string]string, title, content string) error {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
 
+	// 不论 HTTP 状态先解析 JSON：3.0 的业务失败（例如 Key 不存在）回的是 HTTP 400 + JSON，
+	// 先按状态码报错只能看到一句「HTTP 400」，真正的原因在 message 里。
 	var result struct {
 		Success bool   `json:"success"`
+		Message string `json:"message"`
 		Reason  string `json:"reason"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
+		// 解析不了（网关错误页之类）才退回按 HTTP 状态报。
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
 		return fmt.Errorf("Qmsg 返回无法解析: %s", strings.TrimSpace(string(body)))
 	}
 	if !result.Success {
-		return fmt.Errorf("Qmsg 发送失败: %s", strings.TrimSpace(result.Reason))
+		// 3.0 把原因放在 message；旧接口放在 reason，留着回退以防对端返回旧格式。
+		reason := strings.TrimSpace(result.Message)
+		if reason == "" {
+			reason = strings.TrimSpace(result.Reason)
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return fmt.Errorf("Qmsg 发送失败: %s", reason)
+	}
+	if resp.StatusCode >= 400 {
+		// success=true 却带着错误状态码，按失败算，免得把对端异常当成发送成功。
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	return nil

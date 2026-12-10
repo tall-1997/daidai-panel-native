@@ -287,21 +287,23 @@ func TestConfigListExposesPanelShapeStyle(t *testing.T) {
 	if got, _ := item["group"].(string); got != "branding" {
 		t.Fatalf("expected panel_shape_style group branding, got %q", got)
 	}
-	if got, _ := item["default_value"].(string); got != "square" {
-		t.Fatalf("expected panel_shape_style default_value square, got %q", got)
+	// v4.0 起默认改为 theme（跟随主题），见 design §1.3 / §1.4。
+	if got, _ := item["default_value"].(string); got != "theme" {
+		t.Fatalf("expected panel_shape_style default_value theme, got %q", got)
 	}
 	// 库里没记录时 value 必须回落成默认值，否则 Web 首帧会拿到空串。
-	if got, _ := item["value"].(string); got != "square" {
-		t.Fatalf("expected panel_shape_style fallback value square, got %q", got)
+	if got, _ := item["value"].(string); got != "theme" {
+		t.Fatalf("expected panel_shape_style fallback value theme, got %q", got)
 	}
 
-	// 选项必须恰好是 square / rounded 两项：多一项 Web 渲染得出来但没有对应刻度，
+	// 选项必须恰好是 theme / square / rounded 三项（v4.0 新增 theme）：多一项 Web 渲染得出来但没有对应刻度，
 	// 少一项则用户切不回去。
 	rawOptions, ok := item["options"].([]interface{})
-	if !ok || len(rawOptions) != 2 {
-		t.Fatalf("expected panel_shape_style to carry 2 options, got %#v", item["options"])
+	if !ok || len(rawOptions) != 3 {
+		t.Fatalf("expected panel_shape_style to carry 3 options, got %#v", item["options"])
 	}
 	wantOptions := []struct{ value, label string }{
+		{"theme", "跟随主题"},
 		{"square", "直角"},
 		{"rounded", "圆角"},
 	}
@@ -324,6 +326,94 @@ func TestConfigListExposesPanelShapeStyle(t *testing.T) {
 	}
 	if got, err := model.NormalizeSystemConfigValue("panel_shape_style", " ROUNDED "); err != nil || got != "rounded" {
 		t.Fatalf("expected panel_shape_style to normalize \" ROUNDED \" to rounded, got %q err=%v", got, err)
+	}
+}
+
+// v4.0 主题工坊新增的 7 项只对网页生效。APP 的设置页按 /api/configs 通用渲染，
+// 下发过去会多出 7 个没用的输入框（背景图还是几 MB 的 data URL），已经装在手机上的旧版 APP 也会受影响。
+// 所以 APP 请求时这 7 项整项不下发；网页照常拿到，并带 web_only=true。
+var webOnlyPanelConfigKeys = []string{
+	"panel_theme_preset",
+	"panel_accent_color",
+	"panel_background_effect",
+	"panel_background_image",
+	"panel_glass_blur",
+	"panel_density",
+	"panel_custom_css",
+}
+
+func requestConfigList(t *testing.T, token string, headers map[string]string) map[string]interface{} {
+	t.Helper()
+	engine := newProtectedRouter()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/configs", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
+	}
+	payload := decodeJSONMap(t, rec)
+	data, ok := payload["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected data map, got %T", payload["data"])
+	}
+	return data
+}
+
+func TestConfigListHidesWebOnlyKeysFromApp(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	admin := testutil.MustCreateUser(t, "web-only-app-admin", "admin")
+	token := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
+	// 库里存过值的行也不能漏出去：List 末尾会把「注册表外的键」兜底下发，web_only 项必须同时从那里摘掉。
+	database.DB.Where("`key` = ?", "panel_custom_css").Delete(&model.SystemConfig{})
+	if err := database.DB.Create(&model.SystemConfig{Key: "panel_custom_css", Value: ".a{color:red}"}).Error; err != nil {
+		t.Fatalf("seed panel_custom_css: %v", err)
+	}
+
+	data := requestConfigList(t, token, map[string]string{"X-Client-App": "daidai-panel-app"})
+
+	for _, key := range webOnlyPanelConfigKeys {
+		if _, exists := data[key]; exists {
+			t.Fatalf("expected %s to be hidden from APP, got %#v", key, data[key])
+		}
+	}
+	// panel_shape_style 在 v4.0 之前 APP 就看得到，不能跟着收回；其它面板项照常下发。
+	for _, key := range []string{"panel_shape_style", "panel_title"} {
+		if _, ok := data[key].(map[string]interface{}); !ok {
+			t.Fatalf("expected %s to still be sent to APP, got %#v", key, data[key])
+		}
+	}
+}
+
+func TestConfigListMarksWebOnlyKeysForWeb(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	admin := testutil.MustCreateUser(t, "web-only-web-admin", "admin")
+	token := testutil.MustCreateAccessToken(t, admin.Username, admin.Role)
+
+	// 不带任何客户端头 = 网页
+	data := requestConfigList(t, token, nil)
+
+	for _, key := range webOnlyPanelConfigKeys {
+		item, ok := data[key].(map[string]interface{})
+		if !ok {
+			t.Fatalf("expected %s to be sent to web, got %#v", key, data[key])
+		}
+		if got, _ := item["web_only"].(bool); !got {
+			t.Fatalf("expected %s to carry web_only=true, got %#v", key, item["web_only"])
+		}
+	}
+	// 非 web_only 项不带这个键（omitempty 语义），panel_shape_style 尤其不能被标上。
+	shapeStyle, ok := data["panel_shape_style"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected panel_shape_style entry, got %#v", data["panel_shape_style"])
+	}
+	if _, exists := shapeStyle["web_only"]; exists {
+		t.Fatalf("expected panel_shape_style to not carry web_only, got %#v", shapeStyle["web_only"])
 	}
 }
 

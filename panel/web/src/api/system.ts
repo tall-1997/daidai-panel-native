@@ -104,18 +104,88 @@ export interface SystemBadges {
   deps_installing: number
 }
 
+// ---- v4.0「需要关注」（GET /system/attention，design §4.1，F2）----
+// 响应体【没有】外层 data 包装：服务端直接返回 { items }（与 design §4 的 JSON 一致，badges 那种 {data} 是另一套写法）。
+// 角色裁剪与 /system/badges 一致；已按 err → warn → info、同级按 at 倒序排好（v4.0.3 前最多 20 条）。
+// v4.0.3（#186）起每条带 read（当前用户是否已读），排序不变；未读、已读各最多 20 条（合计最多 40 条），保持原顺序合并下发。
+// 下面的字面量联合只是清单，外加 string 兜底：服务端以后新增类型时照样能显示。
+
+export type AttentionType =
+  | 'task_failing' // 启用中的任务最近 3 条已结束日志全部失败或超时
+  | 'subscription_failed'
+  | 'dependency_failed'
+  | 'update_available' // 服务端【不会】下发（后端没有新版本缓存）：前端复用 checkUpdate 结果自行合并进列表（同 stores/badges.ts 的做法）
+  | 'backup_failed' // 服务端目前【不会】下发（定时备份没有持久化的失败状态），保留类型供以后扩展
+  | 'disk_high' // 数据盘使用率 ≥ 85%
+
+export type AttentionLevel = 'err' | 'warn' | 'info'
+
+export interface AttentionItem {
+  /** 稳定键，例如 task_failing:12；用作 v-for key 与「已处理」动画 */
+  key: string
+  type: AttentionType | (string & {})
+  level: AttentionLevel | (string & {})
+  title: string
+  /** 最近一次日志末尾第一条非空错误行等，≤120 字；可能为空串 */
+  detail: string
+  /** 一键处理的目标：kind 为 task / subscription / dependency / update / backup / disk 等，id 没有时为 0 */
+  target: { kind: string; id: number }
+  /** RFC3339 时间 */
+  at: string
+  /**
+   * v4.0.3（#186）：当前用户是否已读。老面板没有这个字段，按未读处理。
+   * 已读按「用户 + key + 版本」记在服务端，问题再次发生（at 变了）会自动回到未读。
+   */
+  read?: boolean
+}
+
+export interface SystemAttention {
+  items: AttentionItem[]
+}
+
 export const systemApi = {
   info: () => request.get('/system/info'),
   machineCode: () => request.get('/system/machine-code'),
   dashboard: (range?: number) => request.get('/system/dashboard', { params: range ? { range } : undefined }),
   stats: () => request.get('/system/stats'),
   badges: () => request.get('/system/badges') as Promise<{ data: SystemBadges }>,
+  /** v4.0 F2：需要关注的条目（viewer+）。响应没有 data 包装，见 SystemAttention 上方说明 */
+  attention: () => request.get('/system/attention') as Promise<SystemAttention>,
+  /**
+   * v4.0.3（#186）：把「需要关注」的条目标记为已读。回传客户端看到的 key / at / level，
+   * 服务端只记版本与当前一致的条目（其余保持未读）；返回 { marked } = 实际写入条数
+   */
+  attentionRead: (payload: { items: Array<Pick<AttentionItem, 'key' | 'at' | 'level'>> }) =>
+    request.post('/system/attention/read', payload) as Promise<{ marked: number }>,
   version: () => request.get('/system/version'),
   publicVersion: () => request.get('/system/public-version'),
   panelSettings: () => request.get('/system/panel-settings'),
   checkUpdate: () => request.get('/system/check-update'),
   updateStatus: () => request.get('/system/update-status'),
   updatePanel: () => request.post('/system/update'),
+  /**
+   * 上传更新包（#189，v4.0.5，仅二进制部署）：文件必须与最新 Release 里本机平台附件的 SHA-256 一致，
+   * 还要带当前登录密码（开了两步验证再带 totp_code）。成功后返回与 updatePanel 相同的更新状态快照，
+   * 之后照常轮询 updateStatus。身份验证失败时是 400 / 429 + code（同安全开关）。
+   * 密码字段放在文件前面，便于服务端按顺序读取。
+   */
+  uploadUpdatePackage: (
+    file: File,
+    credentials: { password: string; totp_code?: string },
+    onProgress?: (percent: number) => void,
+  ) => {
+    const formData = new FormData()
+    formData.append('password', credentials.password)
+    if (credentials.totp_code) formData.append('totp_code', credentials.totp_code)
+    formData.append('file', file)
+    return request.post('/system/update/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 0,
+      onUploadProgress: onProgress
+        ? (e: any) => { if (e.total) onProgress(Math.round((e.loaded * 100) / e.total)) }
+        : undefined,
+    }) as Promise<{ message?: string; data?: PanelUpdateStatus }>
+  },
   restart: () => request.post('/system/restart'),
   /**
    * 停止面板服务 —— 只有 Magisk 模块版可用，且要求外壳版本 >= 2。
@@ -187,6 +257,12 @@ export interface SystemConsoleMeta {
   distribution?: string
   /** 单条命令的超时分钟数，由系统配置 console_timeout_minutes 决定 */
   timeout_minutes?: number
+  /**
+   * v4.0.4：管理员是否在「系统设置 → 任务运行」打开了「启用系统命令行」（配置项 console_enabled，默认关）。
+   * false 时 POST /system/console/run 回 403 code=console_disabled；查看日志 / 停止 / 清除不受影响。
+   * 老服务端不下发这个字段，前端按「已开启」处理（老版本没有这道开关）
+   */
+  enabled?: boolean
 }
 
 /** 一次命令执行的输出快照。与脚本调试的轮询接口同形，外面还包一层 data */
@@ -270,6 +346,37 @@ export const configApi = {
   set: (data: { key: string; value: string; description?: string }) => request.post('/configs', data),
   batchSet: (configs: Record<string, string>) => request.put('/configs/batch', { configs }),
   delete: (key: string) => request.delete(`/configs/${key}`),
+}
+
+/**
+ * v4.0.4「安全开关」：MCP 服务 / 允许写入 / 允许执行代码类工具 / 系统命令行这四个键
+ * 不能再走通用配置接口（POST /configs、PUT /configs/batch 改它们会回 400 code=security_switch_protected），
+ * 只能用这个接口改。
+ *
+ * - 省略的字段不改；
+ * - 只要有一项从关变开，就必须带当前登录密码，账号开了两步验证还要带 totp_code；只关不开时不用验证；
+ * - 关父开关时服务端会把子开关一并关掉（关 MCP = 三项全关；关写入 = 执行也关），以响应里的 data 为准。
+ *
+ * 错误一律不用 401（请求拦截器会把 401 当登录失效），而是 400 / 429 + code：
+ * password_required / invalid_password / two_factor_required / invalid_totp / invalid_switch_combo / too_many_attempts
+ */
+export interface SecuritySwitchState {
+  mcp_enabled: boolean
+  mcp_allow_mutations: boolean
+  mcp_allow_exec: boolean
+  console_enabled: boolean
+}
+
+export type SecuritySwitchKey = keyof SecuritySwitchState
+
+export interface SecuritySwitchUpdate extends Partial<SecuritySwitchState> {
+  password?: string
+  totp_code?: string
+}
+
+export const securitySwitchApi = {
+  update: (data: SecuritySwitchUpdate) =>
+    request.put('/system/security-switches', data) as Promise<{ message: string; data: SecuritySwitchState }>,
 }
 
 export const platformTokenApi = {

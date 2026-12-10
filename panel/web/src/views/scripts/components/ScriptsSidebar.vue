@@ -48,6 +48,8 @@ const props = defineProps<{
   onMoveToRoot?: (path: string, isDir: boolean) => void | Promise<void>
   /** 收起目录树。只在桌面宽屏可用，≤1024 由 mobileShowEditor 的互斥模式负责藏列表 */
   onToggleCollapse: () => void
+  /** 展开懒加载目录时取它的子项（#183），失败返回 null */
+  onLoadLazyDir?: (key: string) => Promise<TreeNode[] | null>
 }>()
 
 const sidebarRef = ref<HTMLElement>()
@@ -73,7 +75,10 @@ function onNewAction(key: string) {
 }
 
 // ===== 目录树排序（issue #160）=====
-// 纯前端排序：目录始终在文件前，同层按所选规则；时间相同或缺失按名称兜底，创建时间拿不到用 mtime 兜底。
+// 纯前端排序：目录始终在文件前，同层按所选规则；时间相同或缺失按名称兜底。
+// 「创建时间」取 btime 与 mtime 中较早的那个（issue #169）：迁移拷贝（cp -a）、解压备份会把所有文件的 btime
+// 刷成拷贝那一刻（全员相同、排序退回按名称），mtime 却保留原值；btime 比 mtime 晚就说明它记的不是真正的创建时间。
+// 只有其一时取那一个，都没有当 0。只影响排序比较，接口返回的原始值不变。
 type ScriptSortMode = 'name_asc' | 'name_desc' | 'btime_desc' | 'btime_asc' | 'mtime_desc'
 const SCRIPTS_SORT_MODE_KEY = 'dd:scripts:sort_mode'
 const sortOptions: { value: ScriptSortMode; label: string }[] = [
@@ -110,13 +115,64 @@ function onSortCommand(command: string) {
   }
 }
 
+// ===== 懒加载目录（#183）=====
+// 后端对子项太多的目录只给 lazy:true、children 为空。el-tree 没有子节点就不画展开箭头，
+// 所以显示层给它塞一个占位子节点；展开时再去取真实子项，用 updateKeyChildren 原地换掉占位，
+// 不走 fileTree → setData 那条路（那样会把用户已经展开的目录全部收起）。
+// 占位 key 用 `<` `>` 包起来：这两个字符不会出现在真实脚本路径里，不会和真文件撞 key。
+function lazyPlaceholder(dirKey: string): TreeNode {
+  return { key: `${dirKey}/<lazy>`, title: '加载中…', isLeaf: true, placeholder: true }
+}
+
+// 已经展开取过子项的懒加载目录。只给「未加载」提示与搜索过滤用，用 ref 包一层保证模板能跟着更新
+const loadedLazyKeys = ref(new Set<string>())
+// 正在取的目录，防止快速连点展开时重复请求
+const loadingLazyKeys = new Set<string>()
+
+function isLazyPending(data: TreeNode) {
+  return Boolean(data.lazy) && !loadedLazyKeys.value.has(data.key)
+}
+
+async function handleNodeExpand(data: TreeNode, node: { collapse: () => void }) {
+  if (!isLazyPending(data) || !props.onLoadLazyDir || loadingLazyKeys.has(data.key)) return
+  loadingLazyKeys.add(data.key)
+  try {
+    const children = await props.onLoadLazyDir(data.key)
+    if (!children) {
+      // 取失败（已提示过错误）：收起来，下次展开再试
+      node.collapse()
+      return
+    }
+    treeRef.value?.updateKeyChildren(data.key, sortTreeNodes(children, sortMode.value))
+    loadedLazyKeys.value = new Set(loadedLazyKeys.value).add(data.key)
+    // 新挂上的子节点默认都是可见的，搜索框里有词时补套一次过滤
+    if (searchKeyword.value) filterTree(searchKeyword.value)
+  } finally {
+    loadingLazyKeys.delete(data.key)
+  }
+}
+
+// 搜索时提示「有目录没加载、没搜到它里面」。只看初始树里的懒加载目录，展开后才冒出来的更深一层不算，够用了
+const hasUnloadedLazyDirs = computed(() => {
+  const walk = (nodes: TreeNode[]): boolean =>
+    nodes.some(node => !node.isLeaf && (isLazyPending(node) || walk(node.children || [])))
+  return walk(sortedFileTree.value)
+})
+
 function sortTreeNodes(nodes: TreeNode[], mode: ScriptSortMode): TreeNode[] {
-  const copied = nodes.map(node => (node.isLeaf ? node : { ...node, children: sortTreeNodes(node.children || [], mode) }))
+  const copied = nodes.map((node) => {
+    if (node.isLeaf) return node
+    if (node.lazy) return { ...node, children: [lazyPlaceholder(node.key)] }
+    return { ...node, children: sortTreeNodes(node.children || [], mode) }
+  })
   return copied.sort((a, b) => {
     if (a.isLeaf !== b.isLeaf) return a.isLeaf ? 1 : -1
     let diff = 0
     if (mode === 'btime_desc' || mode === 'btime_asc') {
-      diff = (a.btime ?? a.mtime ?? 0) - (b.btime ?? b.mtime ?? 0)
+      // 两个都有取较早者；只有一个用那一个；都没有当 0
+      const aCreated = a.btime != null && a.mtime != null ? Math.min(a.btime, a.mtime) : (a.btime ?? a.mtime ?? 0)
+      const bCreated = b.btime != null && b.mtime != null ? Math.min(b.btime, b.mtime) : (b.btime ?? b.mtime ?? 0)
+      diff = aCreated - bCreated
       if (mode === 'btime_desc') diff = -diff
     } else if (mode === 'mtime_desc') {
       diff = (b.mtime ?? 0) - (a.mtime ?? 0)
@@ -135,11 +191,29 @@ const sortedFileTree = computed(() => sortTreeNodes(props.fileTree, sortMode.val
 
 function filterNode(value: string, data: TreeNode) {
   if (!value) return true
+  // 占位行搜索时不显示；还没加载的懒加载目录始终留着（带「未加载」小字），告诉用户它里面没被搜到
+  if (data.placeholder) return false
+  if (isLazyPending(data)) return true
   return (data.title || '').toLowerCase().includes(value.toLowerCase())
 }
 
+// 跑一次搜索过滤。EP 的 TreeStore.filter 会对可见的非叶子节点直接 node.expand()（不发 node-expand 事件），
+// 还没加载的懒加载目录（#183）被这样程序化展开后，里面只有那行占位，清空搜索后就一直停在「加载中…」。
+// 所以过滤完把它们收回去，用户自己点开时才走 handleNodeExpand 去取子项。
+// filter 的遍历是异步的（每 80 个兄弟节点 await 一次 nextTick），但全在微任务里跑完，等到下一个宏任务再收才收得干净。
+function filterTree(value: string) {
+  treeRef.value?.filter(value)
+  setTimeout(() => {
+    const nodesMap: Record<string, { expanded: boolean; data: TreeNode; collapse: () => void }> =
+      treeRef.value?.store?.nodesMap || {}
+    for (const node of Object.values(nodesMap)) {
+      if (node.expanded && isLazyPending(node.data)) node.collapse()
+    }
+  })
+}
+
 watch(searchKeyword, (val) => {
-  treeRef.value?.filter(val)
+  filterTree(val)
 })
 
 // ===== 目录树定位（issue #136）=====
@@ -320,7 +394,8 @@ async function revealInTree(path: string) {
  *   高亮不能停在刚点的那个上。打开成功时 currentFile 已经是它，这一步等于原地不动。
  */
 async function handleTreeNodeClick(data: TreeNode) {
-  if (!data.isLeaf) {
+  // 占位行不是文件，点它只把高亮拉回当前文件
+  if (!data.isLeaf || data.placeholder) {
     setHighlight(props.currentFile, false)
     return
   }
@@ -350,8 +425,11 @@ watch(
     // 结果 Node.expanded=true、组件 expanded=false：目录看着是收起的，而且点它也展不开（EP 按组件的值判断，只会重复 expand）。
     // 重命名 / 拖拽当前文件后它所在的目录最容易中招。await 本轮的 nextTick 之后再展开，先后顺序就对了。
     await nextTick()
+    // 树整棵换新了：懒加载目录要么已经带着子项（切换排序时，子项已写回 fileTree、lazy 已清），
+    // 要么是重新取回的、又成了未加载（刷新时），两种情况都不该再沿用旧的「已加载」记录
+    loadedLazyKeys.value = new Set()
     // setData 把节点全部重置成 visible，搜索框里的词却还在：补套一次过滤，免得「框里有词、树没过滤」
-    if (searchKeyword.value) treeRef.value?.filter(searchKeyword.value)
+    if (searchKeyword.value) filterTree(searchKeyword.value)
     void revealInTree(props.currentFile)
   },
   { flush: 'post' }
@@ -398,7 +476,7 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
                 v-for="option in sortOptions"
                 :key="option.value"
                 :command="option.value"
-                :style="sortMode === option.value ? { color: 'var(--el-color-primary)', fontWeight: 600 } : undefined"
+                :style="sortMode === option.value ? { color: 'var(--dd-accent-ink)', fontWeight: 600 } : undefined"
               >
                 {{ option.label }}
               </el-dropdown-item>
@@ -462,11 +540,22 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
         empty-text="暂无脚本文件"
         @node-drop="onNodeDrop"
         @node-click="handleTreeNodeClick"
+        @node-expand="handleNodeExpand"
       >
         <template #default="{ data }">
-          <ScriptTreeNode :data="data" :on-open-rename="onOpenRename" :on-delete="onDelete" :on-move-to-root="onMoveToRoot" />
+          <ScriptTreeNode
+            :data="data"
+            :lazy-pending="isLazyPending(data)"
+            :on-open-rename="onOpenRename"
+            :on-delete="onDelete"
+            :on-move-to-root="onMoveToRoot"
+          />
         </template>
       </el-tree>
+      <!-- 搜索只覆盖已加载的部分（#183）：有懒加载目录没展开过时，在树底下说一声 -->
+      <p v-if="searchKeyword && hasUnloadedLazyDirs" class="sidebar-lazy-hint">
+        标「未加载」的目录内容较多，展开后才会加载，搜索暂不包含它们里面的文件
+      </p>
     </div>
 
     <footer class="sidebar-footer">
@@ -511,12 +600,11 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
 .sidebar-top {
   display: flex;
   border-bottom: 1px solid color-mix(in srgb, var(--el-border-color-lighter) 80%, transparent);
-  padding-bottom: 10px;
   position: relative;
   flex-direction: column;
   gap: 10px;
   flex-shrink: 0;
-  padding: 16px 14px 0;
+  padding: 14px 14px 10px;
 }
 
 .sidebar-search {
@@ -538,7 +626,9 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
     border-radius: var(--dd-radius-button);
     padding: 4px 12px;
     box-shadow: 0 0 0 1px var(--el-border-color-lighter) inset;
-    transition: box-shadow 0.2s, background 0.2s;
+    transition:
+      box-shadow var(--dd-motion-fast) var(--dd-ease-standard),
+      background-color var(--dd-motion-fast) var(--dd-ease-standard);
     background: var(--el-fill-color-light);
   }
 
@@ -577,7 +667,7 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
 
 // issue #144 / v3.3.2：这里原来是一块灰底圆角槽（padding + border-radius + color-mix 底色），
 // 实测槽底色把刷新按钮衬得像被额外「框」了一层，已收成纯排布容器（槽没底色后圆角只是死声明，一并删）。
-// 暗色那份底色覆盖在文件末尾的 html.dark 块里，删这里就必须一起删，否则是「浅色干净、暗色还留着」的半主题 bug。
+// v4.0 起本文件的 html.dark 暗色补丁已整体删除：分区线与执行器卡片底色都由主题令牌决定明暗。
 // 编辑器侧的同构槽 ScriptsEditorPane 的 .hero-actions 同口径处理
 .sidebar-toolbar-actions {
   display: flex;
@@ -619,10 +709,13 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: color 0.15s, background 0.15s, border-color 0.15s;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
-    color: var(--el-color-primary);
+    color: var(--dd-accent-ink);
     border-color: color-mix(in srgb, var(--el-color-primary) 40%, var(--el-border-color-lighter));
     background: color-mix(in srgb, var(--el-color-primary) 6%, transparent);
   }
@@ -657,7 +750,7 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
     padding-left: 4px;
     // 目录树的行是可点小块（hover / 选中都会上底色）→ control 档
     border-radius: var(--dd-radius-control);
-    transition: background 0.15s;
+    transition: background-color var(--dd-motion-fast) var(--dd-ease-standard);
     font-size: 13px;
     overflow: hidden;
   }
@@ -719,6 +812,14 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
   }
 }
 
+// 懒加载目录的搜索提示（#183），跟在树下面，弱化文字色
+.sidebar-lazy-hint {
+  margin: 8px 6px 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-placeholder);
+}
+
 .sidebar-footer {
   flex-shrink: 0;
   padding: 10px 14px 14px;
@@ -741,15 +842,17 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
   text-align: left;
   cursor: pointer;
   font-family: inherit;
-  transition: background 0.15s, border-color 0.15s;
+  transition:
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
-    background: color-mix(in srgb, var(--scripts-accent, #22c55e) 8%, var(--el-fill-color-light));
-    border-color: color-mix(in srgb, var(--scripts-accent, #22c55e) 40%, var(--el-border-color-lighter));
+    background: color-mix(in srgb, var(--scripts-accent, var(--dd-accent)) 8%, var(--el-fill-color-light));
+    border-color: color-mix(in srgb, var(--scripts-accent, var(--dd-accent)) 40%, var(--el-border-color-lighter));
   }
 
   &:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--scripts-accent, #22c55e) 70%, transparent);
+    outline: 2px solid color-mix(in srgb, var(--scripts-accent, var(--dd-accent)) 70%, transparent);
     outline-offset: 2px;
   }
 }
@@ -762,8 +865,8 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--scripts-accent, #22c55e);
-  background: color-mix(in srgb, var(--scripts-accent, #22c55e) 12%, transparent);
+  color: var(--scripts-accent, var(--dd-accent));
+  background: color-mix(in srgb, var(--scripts-accent, var(--dd-accent)) 12%, transparent);
   flex-shrink: 0;
 }
 
@@ -797,29 +900,15 @@ watch(sidebarHidden, async (hidden, wasHidden) => {
     padding: 0;
   }
 
+  // 窄屏/移动模式下始终展开节点操作按钮，避免收起占位后触控无法呼出菜单
   :deep(.tree-node) {
-    .tree-node-actions,
-    .tree-node-ext {
+    .tree-node-actions {
+      max-width: 28px;
+      margin-left: 6px;
+      overflow: visible;
       opacity: 1;
     }
   }
 }
 </style>
 
-
-<style lang="scss">
-html.dark {
-  /* 暗色卡面/边框由 --el-bg-color 与 index.vue 的卡片样式自动适配，
-     此处仅保留内部分区线与执行器卡片底色的暗色覆盖。
-     issue #144 / v3.3.2：工具条按钮组 .sidebar-toolbar-actions 的槽底色已在浅色侧删掉，
-     这里的暗色覆盖同步移除，别再往回加 */
-  .scripts-sidebar .sidebar-top,
-  .scripts-sidebar .sidebar-footer {
-    border-color: rgba(255,255,255,0.08);
-  }
-
-  .scripts-sidebar .runner-card {
-    background: color-mix(in srgb, var(--el-bg-color-overlay) 92%, black);
-  }
-}
-</style>

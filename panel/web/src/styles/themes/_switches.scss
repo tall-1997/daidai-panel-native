@@ -1,0 +1,88 @@
+// ============================================================================
+// 主题之上的开关：背景效果（data-dd-bg）、玻璃开关（data-dd-glass）、界面密度（data-dd-density）。
+// 都由 utils/panelAppearance.ts 的 applyThemeAppearance() 写到 <html> 上（首屏由 index.html 的内联脚本先写一遍）。
+//
+// 🔴 背景与玻璃两组必须写成「主题选择器 + 开关属性」的组合，特异性才压得过主题块：
+//    亮色主题块 html[data-dd-theme="x"] 是 (0,1,1)、暗色块 html.dark[data-dd-theme="x"] 是 (0,2,1)；
+//    只写 html[data-dd-bg="plain"]（0,1,1）的话暗色下完全不生效，亮色下靠先后顺序碰运气。
+// ============================================================================
+
+// —— 背景效果（主题工坊「背景」）：theme = 跟随主题，不写任何覆盖 ——
+html[data-dd-theme][data-dd-bg="plain"],
+html.dark[data-dd-theme][data-dd-bg="plain"] {
+  --dd-bg-blob-opacity: 0;
+  --dd-bg-grid-opacity: 0;
+  --dd-bg-noise-opacity: 0;
+  --dd-bg-scan-opacity: 0;
+}
+
+html[data-dd-theme][data-dd-bg="aurora"],
+html.dark[data-dd-theme][data-dd-bg="aurora"] {
+  --dd-bg-blob-opacity: 0.6;
+  --dd-bg-grid-opacity: 0;
+  --dd-bg-noise-opacity: 0;
+  --dd-bg-scan-opacity: 0;
+}
+
+html[data-dd-theme][data-dd-bg="grid"],
+html.dark[data-dd-theme][data-dd-bg="grid"] {
+  --dd-bg-blob-opacity: 0;
+  --dd-bg-grid-opacity: 0.5;
+  --dd-bg-noise-opacity: 0;
+  --dd-bg-scan-opacity: 0;
+}
+
+// 背景图：图片本身由 AppBackdrop 画，这里只把会和图片抢戏的层关掉
+html[data-dd-theme][data-dd-bg="image"],
+html.dark[data-dd-theme][data-dd-bg="image"] {
+  --dd-bg-blob-opacity: 0;
+  --dd-bg-grid-opacity: 0;
+  --dd-bg-noise-opacity: 0;
+  --dd-bg-scan-opacity: 0;
+}
+
+// —— 玻璃开关 ——
+// 三态（v4.0.2 起，由 applyThemeAppearance 决定）：
+//   on       用户 / 管理员显式把玻璃模糊设成 > 0：卡片（.dd-glass）、下拉浮层恢复毛玻璃；
+//   off      默认：卡片实色不透底（下面把 --dd-surface 换成实色），只有侧栏外壳保留主题玻璃
+//            （素白 / 极光 / 晨雾 / 终端在主题块里给了半透明的 --dd-sidebar-bg，模糊封顶 12px）；
+//   disabled 用户显式把模糊设为 0、低端机降级、或流畅模式：连同侧栏、下拉浮层一并关掉模糊并退回实色，
+//            避免出现「半透明无模糊」透出底层图案。
+html[data-dd-theme][data-dd-glass="off"],
+html.dark[data-dd-theme][data-dd-glass="off"],
+html[data-dd-theme][data-dd-glass="disabled"],
+html.dark[data-dd-theme][data-dd-glass="disabled"] {
+  --dd-surface: var(--dd-surface-solid);
+}
+
+html[data-dd-theme][data-dd-glass="disabled"],
+html.dark[data-dd-theme][data-dd-glass="disabled"] {
+  --dd-sidebar-bg: var(--dd-surface-solid);
+  --dd-sidebar-blur: 0px;
+}
+
+// —— 界面密度（主题工坊「密度」）：只动少量变量，不改布局 ——
+// 默认（cozy）的值写在 global.scss 的 :root 与 _layout.scss；这里只写另外两档。
+// 字号只改 body（--dd-font-size），<html> 的 14px 不动：项目里的 rem 都按 14px 写的，改根字号等于整站缩放。
+html[data-dd-density="compact"] {
+  --dd-pad: 14px;
+  --dd-gap: 12px;
+  --dd-font-size: 13px;
+  --dd-table-cell-py: 5px;
+}
+
+html[data-dd-density="roomy"] {
+  --dd-pad: 26px;
+  --dd-gap: 22px;
+  --dd-font-size: 15px;
+  --dd-table-cell-py: 12px;
+}
+
+// EP 表格行高：桌面端统一走 --dd-table-cell-py（限定 ≥769px，避免 roomy 压过移动端 6px 紧凑表格）。
+// 显式带了 size="small" / "large" 的表格是页面自己选的尺寸，不跟密度走。
+@media screen and (min-width: 769px) {
+  html[data-dd-theme] .el-table:not(.el-table--small, .el-table--large) .el-table__cell {
+    padding-top: var(--dd-table-cell-py, 9px);
+    padding-bottom: var(--dd-table-cell-py, 9px);
+  }
+}

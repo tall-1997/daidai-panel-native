@@ -8,12 +8,15 @@ const props = defineProps<{
   onOpenRename: (path: string) => void
   onDelete: (path: string, isDir: boolean) => void | Promise<void>
   onMoveToRoot?: (path: string, isDir: boolean) => void | Promise<void>
+  /** 懒加载目录还没展开取过子项（#183）：标一个「未加载」小字，提示搜索没覆盖到它里面 */
+  lazyPending?: boolean
 }>()
 
 const isInSubDir = computed(() => props.data.key.includes('/'))
 
 const dotColor = computed(() => {
-  if (!props.data.isLeaf) return 'var(--scripts-folder-dot, #94a3b8)'
+  // 文件夹点用中性灰令牌；下面各扩展名的颜色是语言识别色（同 GitHub 语言色），刻意保持固定
+  if (!props.data.isLeaf) return 'var(--dd-text-3)'
   const ext = props.data.title.split('.').pop()?.toLowerCase()
   switch (ext) {
     case 'js':
@@ -51,9 +54,18 @@ const extLabel = computed(() => {
 </script>
 
 <template>
-  <div class="tree-node" :class="{ 'is-folder': !data.isLeaf, 'is-leaf': data.isLeaf }">
+  <!-- 懒加载目录的占位子节点：只有一行「加载中…」，没有色标和操作菜单 -->
+  <div v-if="data.placeholder" class="tree-node is-placeholder">
+    <span class="tree-node-label">{{ data.title }}</span>
+  </div>
+  <div v-else class="tree-node" :class="{ 'is-folder': !data.isLeaf, 'is-leaf': data.isLeaf }">
     <span class="tree-node-dot" :style="{ background: dotColor }" aria-hidden="true"></span>
     <span class="tree-node-label">{{ data.title }}</span>
+    <span
+      v-if="lazyPending"
+      class="tree-node-lazy"
+      title="这个目录内容较多，展开时才加载；搜索只覆盖已加载的部分"
+    >未加载</span>
     <span v-if="extLabel" class="tree-node-ext">{{ extLabel }}</span>
     <div class="tree-node-actions" @click.stop>
       <el-dropdown trigger="click" size="small">
@@ -69,7 +81,7 @@ const extLabel = computed(() => {
               <el-icon><FolderRemove /></el-icon>移动到根目录
             </el-dropdown-item>
             <el-dropdown-item divided @click="onDelete(data.key, !data.isLeaf)">
-              <el-icon><Delete /></el-icon><span style="color: var(--el-color-danger)">删除</span>
+              <el-icon><Delete /></el-icon><span style="color: var(--dd-err-ink)">删除</span>
             </el-dropdown-item>
           </el-dropdown-menu>
         </template>
@@ -85,9 +97,8 @@ const extLabel = computed(() => {
   // 与外层 .el-tree-node__content（ScriptsSidebar.vue 里同样是 control）保持一致，
   // 免得两层底色的圆角错位、在拐角处露出一线深色。
   border-radius: var(--dd-radius-control);
-  transition: background-color 0.16s ease;
+  transition: background-color var(--dd-motion-fast) var(--dd-ease-standard);
   align-items: center;
-  gap: 10px;
   flex: 1;
   width: 100%;
   min-width: 0;
@@ -107,6 +118,7 @@ const extLabel = computed(() => {
 .tree-node-dot {
   width: 8px;
   height: 8px;
+  margin-right: 10px;
   border-radius: 2px;
   flex-shrink: 0;
 }
@@ -121,7 +133,7 @@ const extLabel = computed(() => {
 
 .tree-node-label {
   flex: 1;
-  transition: color 0.15s ease;
+  transition: color var(--dd-motion-fast) var(--dd-ease-standard);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -135,11 +147,31 @@ const extLabel = computed(() => {
   font-weight: 500;
 }
 
+// 懒加载目录（#183）的「未加载」小字与占位行：只用弱化的文字色，不抢文件名的注意力
+.tree-node-lazy {
+  flex-shrink: 0;
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--el-text-color-placeholder);
+  white-space: nowrap;
+}
+
+.tree-node.is-placeholder .tree-node-label {
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+}
+
+// 桌面常态将扩展名标签与操作按钮一并收起占位（0 宽 + 0 间距），把 ~75-95px 宽度还给文件名；
+// hover 或键盘 focus-within 时再展开，避免静态白白挤占长文件名。
 .tree-node-ext {
   font-size: 9.5px;
   font-weight: 700;
   font-family: var(--dd-font-mono);
-  padding: 2px 6px;
+  padding: 2px 0;
+  margin-left: 0;
+  max-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
   // 扩展名是静态标签，与 el-tag 同归控件类 → control 档
   border-radius: var(--dd-radius-control);
   background: color-mix(in srgb, var(--el-fill-color) 85%, transparent);
@@ -148,13 +180,24 @@ const extLabel = computed(() => {
   letter-spacing: 0.4px;
   line-height: 1.3;
   opacity: 0;
-  transition: opacity 0.15s ease;
+  pointer-events: none;
+  transition:
+    opacity var(--dd-motion-fast) var(--dd-ease-standard),
+    max-width var(--dd-motion-fast) var(--dd-ease-standard),
+    padding var(--dd-motion-fast) var(--dd-ease-standard),
+    margin-left var(--dd-motion-fast) var(--dd-ease-standard);
 }
 
 .tree-node-actions {
+  max-width: 0;
+  margin-left: 0;
+  overflow: hidden;
   opacity: 0;
-  transition: opacity 0.15s ease;
   flex-shrink: 0;
+  transition:
+    opacity var(--dd-motion-fast) var(--dd-ease-standard),
+    max-width var(--dd-motion-fast) var(--dd-ease-standard),
+    margin-left var(--dd-motion-fast) var(--dd-ease-standard);
 
   .more-btn {
     cursor: pointer;
@@ -169,11 +212,13 @@ const extLabel = computed(() => {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.15s, color 0.15s;
+    transition:
+      background-color var(--dd-motion-fast) var(--dd-ease-standard),
+      color var(--dd-motion-fast) var(--dd-ease-standard);
 
     &:hover {
       background: var(--el-fill-color);
-      color: var(--el-color-primary);
+      color: var(--dd-accent-ink);
     }
 
     &:focus-visible {
@@ -183,12 +228,32 @@ const extLabel = computed(() => {
   }
 }
 
-.tree-node:hover {
+.tree-node:hover,
+.tree-node:focus-within {
   background: color-mix(in srgb, var(--el-fill-color-light) 86%, transparent);
-  .tree-node-label { color: var(--el-color-primary); }
+  .tree-node-label { color: var(--dd-accent-ink); }
 
-  .tree-node-ext,
+  .tree-node-ext {
+    max-width: 56px;
+    padding: 2px 6px;
+    margin-left: 8px;
+    opacity: 1;
+  }
+
   .tree-node-actions {
+    max-width: 28px;
+    margin-left: 6px;
+    overflow: visible;
+    opacity: 1;
+  }
+}
+
+// 触控设备（含宽屏平板 / 触屏笔记本，无 hover 能力）常驻显示操作入口，避免永远点不到「更多操作」
+@media (hover: none), (pointer: coarse) {
+  .tree-node-actions {
+    max-width: 28px;
+    margin-left: 6px;
+    overflow: visible;
     opacity: 1;
   }
 }

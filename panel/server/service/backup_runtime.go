@@ -13,9 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"daidai-panel/config"
 	"daidai-panel/database"
@@ -315,6 +317,30 @@ func snapshotConfigBundle() (BackupConfigBundle, error) {
 			Enabled:   item.Enabled,
 			CreatedAt: item.CreatedAt,
 			UpdatedAt: item.UpdatedAt,
+		})
+	}
+
+	// 通行密钥按用户名关联（导出时顺手带上，方便人工核对），恢复语义与 2FA 相同
+	usernameByID := make(map[uint]string, len(users))
+	for _, user := range users {
+		usernameByID[user.ID] = user.Username
+	}
+	var passkeys []model.Passkey
+	if err := database.DB.Order("id ASC").Find(&passkeys).Error; err != nil {
+		return BackupConfigBundle{}, fmt.Errorf("load passkeys: %w", err)
+	}
+	for _, item := range passkeys {
+		bundle.Passkeys = append(bundle.Passkeys, BackupPasskey{
+			UserID:       item.UserID,
+			Username:     usernameByID[item.UserID],
+			Name:         item.Name,
+			RPID:         item.RPID,
+			Origin:       item.Origin,
+			CredentialID: item.CredentialID,
+			UserHandle:   item.UserHandle,
+			Credential:   item.Credential,
+			CreatedAt:    item.CreatedAt,
+			LastUsedAt:   item.LastUsedAt,
 		})
 	}
 
@@ -962,6 +988,12 @@ aborted = aborted + excluded.aborted, other = other + excluded.other`,
 	}
 
 	UpdateRestoreProgress("finalizing", "正在刷新任务调度与恢复后状态...", 92)
+	// 勾了「配置」时 system_configs 整表换成了备份里的行，trusted_proxy_cidrs 的旧默认迁移靠这里接上：
+	//   - v3.4.4 之前的老备份不带 model.TrustedProxyCIDRsMigratedConfigKey，InitDefaultConfigs 会把
+	//     其中的旧默认（全部私网段）抬到新默认，并补上标记；
+	//   - 新备份带着标记（导出时整表照搬、restoreSystemConfigs 也不跳过它），里面即使是那几段私网，
+	//     也是管理员自己选的，原样保留。
+	// 没勾「配置」时库里的标记和值都没动过，这里同样什么都不改。
 	model.InitDefaultConfigs()
 	_ = middleware.ConfigureTrustedProxyCIDRs(model.GetRegisteredConfig("trusted_proxy_cidrs"))
 
@@ -1004,19 +1036,35 @@ func shouldSkipRestoredSystemConfigKey(key string) bool {
 	case
 		"auto_update_last_checked_at",
 		"auto_update_pending_version",
-		"auto_update_pending_started_at":
+		"auto_update_pending_started_at",
+		// 静默更新巡检的限流 / 失败去重状态（#177，定义见 handler/system_update_auto.go），同样是运行时状态
+		"auto_update_next_check_at",
+		"auto_update_rate_limited_since",
+		"auto_update_rate_limit_notified",
+		"auto_update_last_failure",
+		"auto_update_last_failure_at":
 		return true
 	default:
-		return false
+		// v4.0.4：四个安全开关（MCP 三项 + 系统命令行）保留当前值，不从备份里覆盖：
+		// 否则拿一份「开着 MCP / 命令行」的旧备份一恢复，就绕过了开启时的密码验证。
+		return model.IsSecuritySwitchConfigKey(strings.TrimSpace(key))
 	}
 }
 
 func protectedRuntimeSystemConfigKeys() []string {
-	return []string{
+	keys := []string{
 		"auto_update_last_checked_at",
 		"auto_update_pending_version",
 		"auto_update_pending_started_at",
+		// #177 静默更新巡检的限流 / 失败去重状态
+		"auto_update_next_check_at",
+		"auto_update_rate_limited_since",
+		"auto_update_rate_limit_notified",
+		"auto_update_last_failure",
+		"auto_update_last_failure_at",
 	}
+	// v4.0.4：安全开关恢复前快照、恢复后写回（勾了「配置」时 system_configs 整表会被清空，见 shouldSkipRestoredSystemConfigKey）。
+	return append(keys, model.SecuritySwitchConfigKeys...)
 }
 
 func snapshotProtectedRuntimeSystemConfigs() map[string]string {
@@ -1178,6 +1226,33 @@ func restoreTwoFactorAuths(tx *gorm.DB, items []BackupTwoFactorAuth, userIDMap m
 	return nil
 }
 
+// restorePasskeys 与 restoreTwoFactorAuths 逐条同构：只恢复能经 userIDMap 映射到新用户 ID 的行。
+// ⚠️ 与 restoreTwoFactorAuths 一样目前没有调用点（用户、2FA、通行密钥只导出不恢复，恢复时保留当前面板的），
+// 成对放着是为了哪天接上用户恢复链路时不会漏掉通行密钥。
+func restorePasskeys(tx *gorm.DB, items []BackupPasskey, userIDMap map[uint]uint) error {
+	for _, item := range items {
+		userID := userIDMap[item.UserID]
+		if userID == 0 {
+			continue
+		}
+		record := model.Passkey{
+			UserID:       userID,
+			Name:         item.Name,
+			RPID:         item.RPID,
+			Origin:       item.Origin,
+			CredentialID: item.CredentialID,
+			UserHandle:   item.UserHandle,
+			Credential:   item.Credential,
+			CreatedAt:    item.CreatedAt,
+			LastUsedAt:   item.LastUsedAt,
+		}
+		if err := tx.Create(&record).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // restoreUserPreferences 与上面的 restoreTwoFactorAuths 逐条同构：
 // 用户主键在恢复时会重新分配，只有能从 userIDMap 映射到新 ID 的记录才恢复，
 // 映射不到（归档里的那个用户没被一起恢复）就整条跳过，写失败则把错误抛给外层事务回滚。
@@ -1307,9 +1382,24 @@ func modelSubscriptionFromBackup(item BackupSubscription) model.Subscription {
 func restoreTasks(tx *gorm.DB, tasks []BackupTask, notifyChannelIDMap map[uint]uint) (map[uint]uint, error) {
 	idMap := make(map[uint]uint, len(tasks))
 	pendingDepends := make(map[uint]uint)
+	convertedCommands := 0
+	convertedLogPaths := 0
 
 	for _, backupTask := range tasks {
 		item := modelTaskFromBackup(backupTask)
+		// Windows 上导出的备份恢复到 Linux / macOS：命令里的脚本路径、日志相对路径可能是 `\` 分隔，
+		// 这里统一成 `/`，否则任务找不到脚本。Windows 主机上两种分隔符都能用，不改。
+		if !restoreHostIsWindows {
+			if converted := convertWindowsTaskCommandPath(item.Command); converted != item.Command {
+				item.Command = converted
+				convertedCommands++
+			}
+			if item.LogPath != nil && strings.Contains(*item.LogPath, "\\") {
+				converted := strings.ReplaceAll(*item.LogPath, "\\", "/")
+				item.LogPath = &converted
+				convertedLogPaths++
+			}
+		}
 		oldID := item.ID
 		oldDepends := item.DependsOn
 		oldNotificationChannelID := item.NotificationChannelID
@@ -1344,7 +1434,155 @@ func restoreTasks(tx *gorm.DB, tasks []BackupTask, notifyChannelIDMap map[uint]u
 		}
 	}
 
+	if convertedCommands > 0 || convertedLogPaths > 0 {
+		log.Printf("restore: converted Windows path separators in %d task commands, %d task log paths", convertedCommands, convertedLogPaths)
+	}
 	return idMap, nil
+}
+
+// restoreHostIsWindows 表示当前主机是不是 Windows；单独做成包级变量是为了测试里能覆盖，
+// 让 Windows 本机和 Linux CI 跑同一组断言。
+var restoreHostIsWindows = runtime.GOOS == "windows"
+
+// convertWindowsTaskCommandPath 把 Windows 上生成的任务命令（如 `task repo\a.py`）里脚本路径那一段的 `\` 换成 `/`。
+//
+// 口径与 splitCommandTokens / ParseCommandExecutionPlan 一致：
+//   - 只处理 task / desi 开头（跳过 -m <超时>、-l）与解释器直连（python3 x.py、node x.js 等）的命令，其余原样返回；
+//   - 路径段 = 路径起始词到第一个以受支持脚本扩展名结尾的词，独立的 `--` 及之后全是参数；脚本参数一律不动；
+//   - 只换 tokenizer 会原样保留的反斜杠（后面不是空格、'、"、\），`\ `、`\"` 这类转义保持原样；单引号内的反斜杠是字面量，也换；
+//   - 在原始字符串上按字节位置就地替换，引号和空白原样保留。
+func convertWindowsTaskCommandPath(command string) string {
+	if restoreHostIsWindows || !strings.Contains(command, "\\") {
+		return command
+	}
+
+	// 按 splitCommandTokens 同样的状态机走一遍，额外记下每个词里「原样保留的反斜杠」在原串中的字节位置。
+	var tokens []string
+	var tokenSlashes [][]int
+	var current strings.Builder
+	var currentSlashes []int
+	var quote rune
+	escaped := false
+	escapePos := 0
+	flush := func() {
+		if current.Len() == 0 {
+			return
+		}
+		tokens = append(tokens, current.String())
+		tokenSlashes = append(tokenSlashes, currentSlashes)
+		current.Reset()
+		currentSlashes = nil
+	}
+	for i, r := range command {
+		if escaped {
+			if r == '\'' || r == '"' || r == '\\' || unicode.IsSpace(r) {
+				current.WriteRune(r)
+			} else {
+				// 反斜杠被原样保留：这是 Windows 路径分隔符的候选位置
+				current.WriteRune('\\')
+				current.WriteRune(r)
+				currentSlashes = append(currentSlashes, escapePos)
+			}
+			escaped = false
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			escapePos = i
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+				continue
+			}
+			// 单引号内的反斜杠在 tokenizer 里是字面量
+			if r == '\\' {
+				currentSlashes = append(currentSlashes, i)
+			}
+			current.WriteRune(r)
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			continue
+		}
+		if unicode.IsSpace(r) {
+			flush()
+			continue
+		}
+		current.WriteRune(r)
+	}
+	if escaped {
+		// 末尾孤立的反斜杠同样原样保留
+		current.WriteRune('\\')
+		currentSlashes = append(currentSlashes, escapePos)
+	}
+	if quote != 0 {
+		// 引号未闭合的命令本来就跑不起来，不动
+		return command
+	}
+	flush()
+	if len(tokens) < 2 {
+		return command
+	}
+
+	// 找脚本路径的起始词
+	start := 0
+	switch classifyCommandRunner(tokens[0]) {
+	case commandRunnerTask, commandRunnerDesi:
+		start = 1
+		for start < len(tokens) {
+			if tokens[start] == "-m" {
+				start += 2
+			} else if tokens[start] == "-l" {
+				start++
+			} else {
+				break
+			}
+		}
+	case commandRunnerInterpreter:
+		// 解释器后面紧跟选项（python -m <模块>、bash -c "..." 等）时没有脚本路径，原样不动
+		if strings.HasPrefix(tokens[1], "-") {
+			return command
+		}
+		start = 1
+	default:
+		return command
+	}
+
+	// 从起始词往后找第一个以受支持扩展名结尾的词，遇到独立的 `--` 就停
+	end := -1
+	for idx := start; idx < len(tokens); idx++ {
+		if tokens[idx] == "--" {
+			break
+		}
+		// 路径起始词之后出现以 - 开头的词，说明前面是依赖命令或解释器、这里是它的参数（如 task dailycheckin --script x.py），
+		// 不是脚本路径；真实路径里几乎不会出现「空格后紧跟 -」的词，整条原样返回，免得把参数（甚至正则）误转
+		if idx > start && strings.HasPrefix(tokens[idx], "-") {
+			return command
+		}
+		if isSupportedScriptExtension(tokens[idx]) {
+			end = idx
+			break
+		}
+	}
+	if end < 0 {
+		return command
+	}
+
+	converted := []byte(command)
+	changed := false
+	for idx := start; idx <= end; idx++ {
+		for _, pos := range tokenSlashes[idx] {
+			converted[pos] = '/'
+			changed = true
+		}
+	}
+	if !changed {
+		return command
+	}
+	return string(converted)
 }
 
 func normalizeRestoredTaskStatus(status float64) float64 {
@@ -1380,8 +1618,23 @@ func restoreSSHKeys(tx *gorm.DB, keys []BackupSSHKey) (map[uint]uint, error) {
 // 于是任务上的 subscription:<旧ID> 标签没法跟着改（见 remapSubscriptionLabels）。
 func restoreSubscriptions(tx *gorm.DB, subscriptions []BackupSubscription, sshKeyIDMap map[uint]uint) (map[uint]uint, error) {
 	idMap := make(map[uint]uint, len(subscriptions))
+	convertedSubscriptions := 0
 	for _, backupSubscription := range subscriptions {
 		item := modelSubscriptionFromBackup(backupSubscription)
+		// Windows 上导出的备份恢复到非 Windows 主机：保存目录、子路径，以及非单文件订阅的别名（当目录用）
+		// 把 `\` 换成 `/`。单文件订阅的别名是文件名，whitelist / blacklist / depend_on 是正则或模式（`\` 有含义），不动。
+		if !restoreHostIsWindows {
+			saveDir := strings.ReplaceAll(item.SaveDir, "\\", "/")
+			subPath := strings.ReplaceAll(item.SubPath, "\\", "/")
+			alias := item.Alias
+			if item.Type != model.SubTypeSingleFile {
+				alias = strings.ReplaceAll(alias, "\\", "/")
+			}
+			if saveDir != item.SaveDir || subPath != item.SubPath || alias != item.Alias {
+				convertedSubscriptions++
+			}
+			item.SaveDir, item.SubPath, item.Alias = saveDir, subPath, alias
+		}
 		oldID := item.ID
 		item.ID = 0
 		item.Status = 0
@@ -1412,6 +1665,9 @@ func restoreSubscriptions(tx *gorm.DB, subscriptions []BackupSubscription, sshKe
 		if oldID != 0 {
 			idMap[oldID] = item.ID
 		}
+	}
+	if convertedSubscriptions > 0 {
+		log.Printf("restore: converted Windows path separators in %d subscriptions", convertedSubscriptions)
 	}
 	return idMap, nil
 }
@@ -1488,12 +1744,18 @@ func restoreTaskLogs(tx *gorm.DB, logs []BackupTaskLog, taskIDMap map[uint]uint)
 			continue
 		}
 
+		logPath := item.LogPath
+		// 日志相对路径是面板自己生成的，Windows 上是 `\` 分隔；恢复到非 Windows 主机统一成 `/`
+		if !restoreHostIsWindows && logPath != nil && strings.Contains(*logPath, "\\") {
+			converted := strings.ReplaceAll(*logPath, "\\", "/")
+			logPath = &converted
+		}
 		logRecord := model.TaskLog{
 			TaskID:    taskID,
 			Content:   item.Content,
 			Status:    item.Status,
 			Duration:  item.Duration,
-			LogPath:   item.LogPath,
+			LogPath:   logPath,
 			StartedAt: item.StartedAt,
 			EndedAt:   item.EndedAt,
 			CreatedAt: item.CreatedAt,

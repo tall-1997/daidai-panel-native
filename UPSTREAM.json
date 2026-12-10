@@ -7,8 +7,8 @@
   },
   "panel": {
     "repository": "https://github.com/linzixuanzz/daidai-panel",
-    "version": "3.4.0",
-    "commit": "9deab3cf45e54e564eaee35d8799aff63fc96930"
+    "version": "4.0.7",
+    "commit": "33397645fba819a19d7dfe2dccddc356a7db8540"
   },
   "integration": "source-merge-with-android-mobilecore-and-kotlin-fallback"
 }

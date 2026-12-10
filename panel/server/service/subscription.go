@@ -73,8 +73,14 @@ func pullSubscriptionWithOperation(ctx context.Context, sub *model.Subscription,
 	var output string
 	var pullErr error
 
+	// 落盘路径先过越界检查：保存目录 / 别名的存量脏数据（如 ../xxx）在这里就让整次拉取失败，
+	// 拉取前指令、拉取、钩子、任务同步都不跑。拉取函数内部还会再查一次（拉取前指令可能改了目录）。
+	pullErr = checkSubscriptionPullTarget(sub)
+
 	// 拉取前指令跑在真正拉取之前，失败就不往下走了（详见 runSubscriptionPreScriptIfConfigured）。
-	pullErr = runSubscriptionPreScriptIfConfigured(sub, emit)
+	if pullErr == nil {
+		pullErr = runSubscriptionPreScriptIfConfigured(sub, emit)
+	}
 	if pullErr == nil && ctx.Err() != nil {
 		pullErr = fmt.Errorf("拉取已停止")
 	}
@@ -270,18 +276,13 @@ func gitHasWorkingTreeChanges(ctx context.Context, repoDir string, env []string)
 }
 
 func pullGitRepoWithCallback(ctx context.Context, sub *model.Subscription, authCfg gitAuthConfig, emit PullCallback) (string, error) {
-	saveDir := sub.SaveDir
-	if saveDir == "" {
-		saveDir = sub.Alias
-		if saveDir == "" {
-			parts := strings.Split(sub.URL, "/")
-			saveDir = strings.TrimSuffix(parts[len(parts)-1], ".git")
-		}
-	}
+	saveDir := subscriptionSaveDir(sub)
 
-	destDir := filepath.Join(config.C.Data.ScriptsDir, saveDir)
-	if absDestDir, err := filepath.Abs(destDir); err == nil {
-		destDir = absDestDir
+	// 目录公式与 subscriptionSaveDir 一致，另外挡住越界和「就是脚本根目录」两种情况：
+	// 下面的 reset --hard / clean -fd 落在错的目录上会直接毁掉别处的文件。
+	destDir, err := resolveGitSubscriptionDestDir(config.C.Data.ScriptsDir, sub)
+	if err != nil {
+		return "", err
 	}
 	env := authCfg.Env
 
@@ -310,7 +311,8 @@ func pullGitRepoWithCallback(ctx context.Context, sub *model.Subscription, authC
 			return fullOutput.String(), err
 		}
 
-		fetchArgs := []string{"fetch", "--depth", "1", "--prune", "origin"}
+		// 分支名是用户填的，放在 `--` 之后：以 - 开头的值（如 --upload-pack=...）不会被 git 当成选项。
+		fetchArgs := []string{"fetch", "--depth", "1", "--prune", "--", "origin"}
 		if strings.TrimSpace(sub.Branch) != "" {
 			fetchArgs = append(fetchArgs, strings.TrimSpace(sub.Branch))
 		}
@@ -426,7 +428,8 @@ func pullGitRepoWithCallback(ctx context.Context, sub *model.Subscription, authC
 				return fullOutput.String(), err
 			}
 
-			fetchArgs := []string{"fetch", "--depth", "1", "--prune", "origin"}
+			// 同上：分支名放在 `--` 之后，防止被当成 git 选项。
+			fetchArgs := []string{"fetch", "--depth", "1", "--prune", "--", "origin"}
 			if strings.TrimSpace(sub.Branch) != "" {
 				fetchArgs = append(fetchArgs, strings.TrimSpace(sub.Branch))
 			}
@@ -473,9 +476,52 @@ func pullGitRepoWithCallback(ctx context.Context, sub *model.Subscription, authC
 		}
 	}
 
-	// 本机版（Android）：新订阅先克隆到 staging，健康检查后再原子替换，
-	// 中途被杀不会留下半残的订阅目录（crash journal 见 atomicReplaceSubscriptionWorktree）。
-	return replaceSubscriptionGitWorktree(ctx, sub, authCfg, destDir, saveDir, env, emit)
+	emit(fmt.Sprintf("[git clone] %s -> %s", authCfg.DisplayURL, saveDir))
+	os.MkdirAll(destDir, 0755)
+	args := []string{"clone", "--depth", "1"}
+	// 告警**不能**在这里丢掉：applySparseCheckout 是唯一 emit 它们的地方，
+	// 而下面 len(sparsePatterns) > 0 不成立时（完整检出、或规则全空）那一整段会被跳过 ——
+	// 于是首次 clone 这条路径上一条提示都打不出来，用户第一次看到「整仓文件全落盘、
+	// 白名单像是失效了」时反而没有任何线索，第二次增量拉取才会有。
+	sparsePatterns, sparseWarnings := buildSubscriptionSparseCheckoutPatterns(sub)
+	if len(sparsePatterns) == 0 {
+		for _, warning := range sparseWarnings {
+			emit(warning)
+		}
+	}
+	if len(sparsePatterns) > 0 {
+		// 有指定子目录/白名单时，先不检出工作区，避免 clone 阶段把整个仓库文件落盘。
+		// --filter=blob:none 对 GitHub 这类支持 partial clone 的远端能少下载无关 blob；
+		// 不支持的远端会退化为普通浅克隆，但工作区仍只会检出匹配路径。
+		args = append(args, "--filter=blob:none", "--no-checkout")
+	}
+	if sub.Branch != "" {
+		args = append(args, "-b", sub.Branch)
+	}
+	// `--` 之后的都按位置参数处理：地址以 - 开头时不会被 git 当成选项（如 --upload-pack=...）。
+	args = append(args, "--", authCfg.RemoteURL, destDir)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = config.C.Data.ScriptsDir
+	cmd.Env = env
+	output, err := runCmdWithCallback(ctx, cmd, emit)
+	if err != nil {
+		return output, err
+	}
+	if len(sparsePatterns) > 0 {
+		var fullOutput strings.Builder
+		fullOutput.WriteString(output)
+		if spErr := applySparseCheckout(ctx, destDir, sub, env, emit); spErr != nil {
+			return fullOutput.String(), spErr
+		}
+		emit("[checkout] 正在按子目录/白名单规则检出订阅文件")
+		cmd = exec.CommandContext(ctx, "git", "checkout", "HEAD")
+		cmd.Dir = destDir
+		cmd.Env = env
+		output, err = runCmdWithCallback(ctx, cmd, emit)
+		fullOutput.WriteString(output)
+		return fullOutput.String(), err
+	}
+	return output, nil
 }
 
 // subscriptionSparseUnsafeChars 列出会让 sparse-checkout「静默少匹配」的 gitignore 元字符。
@@ -836,7 +882,12 @@ func singleFileSubscriptionDestPath(scriptsDir string, sub *model.Subscription) 
 
 func pullSingleFileWithCallback(ctx context.Context, sub *model.Subscription, _ string, emit PullCallback) (string, error) {
 	saveDir, filename := singleFileSubscriptionTarget(sub)
-	destPath := singleFileSubscriptionDestPath(config.C.Data.ScriptsDir, sub)
+	// 目标路径公式不变（singleFileSubscriptionDestPath），只多一道越界检查：
+	// 别名 / 保存目录带 ../ 的存量数据会把文件写到脚本目录外，这里直接让拉取失败。
+	destPath, err := resolveSingleFileSubscriptionDestPath(config.C.Data.ScriptsDir, sub)
+	if err != nil {
+		return "", err
+	}
 	emit(fmt.Sprintf("[下载] %s -> %s/%s", sub.URL, saveDir, filename))
 	output, err := DownloadFileWithContext(ctx, sub.URL, destPath)
 	if output != "" {

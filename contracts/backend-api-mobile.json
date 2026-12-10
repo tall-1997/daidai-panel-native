@@ -206,6 +206,16 @@
     },
     {
       "method": "DELETE",
+      "path": "/api/security/passkeys/:id",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/delete_api_security_passkeys_id"
+    },
+    {
+      "method": "DELETE",
       "path": "/api/security/sessions/:id",
       "module": "security",
       "mobileStatus": "supported",
@@ -553,6 +563,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/delete_api_v1_security_login-logs"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/security/passkeys/:id",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/delete_api_v1_security_passkeys_id"
     },
     {
       "method": "DELETE",
@@ -1216,6 +1236,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/security/passkeys",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_security_passkeys"
+    },
+    {
+      "method": "GET",
       "path": "/api/security/sessions",
       "module": "security",
       "mobileStatus": "supported",
@@ -1283,6 +1313,16 @@
       "authContract": "jwt",
       "streamContract": "sse",
       "testCase": "TestCanonicalSSEHandlerContracts/get_api_subscriptions_id_pull-stream"
+    },
+    {
+      "method": "GET",
+      "path": "/api/system/attention",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_system_attention"
     },
     {
       "method": "GET",
@@ -1426,6 +1466,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/system/processes",
+      "module": "system",
+      "mobileStatus": "android_equivalent",
+      "androidEquivalent": "capability:task_execution",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_system_processes"
+    },
+    {
+      "method": "GET",
       "path": "/api/system/public-version",
       "module": "system",
       "mobileStatus": "supported",
@@ -1483,6 +1533,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/get_api_tasks"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tasks/:id/health",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_tasks_id_health"
     },
     {
       "method": "GET",
@@ -1633,6 +1693,36 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/get_api_tasks_notification-channels"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tasks/recent-runs",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_tasks_recent-runs"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tasks/running",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_tasks_running"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tasks/upcoming",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_tasks_upcoming"
     },
     {
       "method": "GET",
@@ -2156,6 +2246,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/security/passkeys",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_security_passkeys"
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/security/sessions",
       "module": "security",
       "mobileStatus": "supported",
@@ -2223,6 +2323,16 @@
       "authContract": "jwt",
       "streamContract": "sse",
       "testCase": "TestCanonicalSSEHandlerContracts/get_api_v1_subscriptions_id_pull-stream"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/system/attention",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_system_attention"
     },
     {
       "method": "GET",
@@ -2366,6 +2476,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/system/processes",
+      "module": "system",
+      "mobileStatus": "android_equivalent",
+      "androidEquivalent": "capability:task_execution",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_system_processes"
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/system/public-version",
       "module": "system",
       "mobileStatus": "supported",
@@ -2423,6 +2543,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/get_api_v1_tasks"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tasks/:id/health",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_tasks_id_health"
     },
     {
       "method": "GET",
@@ -2573,6 +2703,36 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/get_api_v1_tasks_notification-channels"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tasks/recent-runs",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_tasks_recent-runs"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tasks/running",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_tasks_running"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tasks/upcoming",
+      "module": "tasks",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:tasks",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/get_api_v1_tasks_upcoming"
     },
     {
       "method": "GET",
@@ -2733,6 +2893,26 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/post_api_auth_logout"
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/passkey/login/begin",
+      "module": "auth",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:auth",
+      "authContract": "public",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_auth_passkey_login_begin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/auth/passkey/login/finish",
+      "module": "auth",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:auth",
+      "authContract": "public",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_auth_passkey_login_finish"
     },
     {
       "method": "POST",
@@ -3036,6 +3216,26 @@
     },
     {
       "method": "POST",
+      "path": "/api/security/passkeys/register/begin",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_security_passkeys_register_begin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/security/passkeys/register/finish",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_security_passkeys_register_finish"
+    },
+    {
+      "method": "POST",
       "path": "/api/ssh-keys",
       "module": "ssh-keys",
       "mobileStatus": "supported",
@@ -3053,6 +3253,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/post_api_subscriptions"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/attention/read",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_system_attention_read"
     },
     {
       "method": "POST",
@@ -3096,6 +3306,16 @@
     },
     {
       "method": "POST",
+      "path": "/api/system/processes/kill",
+      "module": "system",
+      "mobileStatus": "android_equivalent",
+      "androidEquivalent": "capability:task_execution",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_system_processes_kill"
+    },
+    {
+      "method": "POST",
       "path": "/api/system/restart",
       "module": "system",
       "mobileStatus": "android_equivalent",
@@ -3133,6 +3353,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/post_api_system_update"
+    },
+    {
+      "method": "POST",
+      "path": "/api/system/update/upload",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_system_update_upload"
     },
     {
       "method": "POST",
@@ -3303,6 +3533,26 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/post_api_v1_auth_logout"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/passkey/login/begin",
+      "module": "auth",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:auth",
+      "authContract": "public",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_auth_passkey_login_begin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/auth/passkey/login/finish",
+      "module": "auth",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:auth",
+      "authContract": "public",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_auth_passkey_login_finish"
     },
     {
       "method": "POST",
@@ -3606,6 +3856,26 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/security/passkeys/register/begin",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_security_passkeys_register_begin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/security/passkeys/register/finish",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_security_passkeys_register_finish"
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/ssh-keys",
       "module": "ssh-keys",
       "mobileStatus": "supported",
@@ -3623,6 +3893,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/post_api_v1_subscriptions"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/attention/read",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_system_attention_read"
     },
     {
       "method": "POST",
@@ -3666,6 +3946,16 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/system/processes/kill",
+      "module": "system",
+      "mobileStatus": "android_equivalent",
+      "androidEquivalent": "capability:task_execution",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_system_processes_kill"
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/system/restart",
       "module": "system",
       "mobileStatus": "android_equivalent",
@@ -3703,6 +3993,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/post_api_v1_system_update"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/system/update/upload",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/post_api_v1_system_update_upload"
     },
     {
       "method": "POST",
@@ -4196,6 +4496,16 @@
     },
     {
       "method": "PUT",
+      "path": "/api/security/passkeys/:id",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/put_api_security_passkeys_id"
+    },
+    {
+      "method": "PUT",
       "path": "/api/ssh-keys/:id",
       "module": "ssh-keys",
       "mobileStatus": "supported",
@@ -4273,6 +4583,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/put_api_system_console_run_id_stop"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/system/security-switches",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/put_api_system_security-switches"
     },
     {
       "method": "PUT",
@@ -4806,6 +5126,16 @@
     },
     {
       "method": "PUT",
+      "path": "/api/v1/security/passkeys/:id",
+      "module": "security",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:security",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/put_api_v1_security_passkeys_id"
+    },
+    {
+      "method": "PUT",
       "path": "/api/v1/ssh-keys/:id",
       "module": "ssh-keys",
       "mobileStatus": "supported",
@@ -4883,6 +5213,16 @@
       "authContract": "jwt",
       "streamContract": "none",
       "testCase": "TestMobileRouteContract/put_api_v1_system_console_run_id_stop"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/system/security-switches",
+      "module": "system",
+      "mobileStatus": "supported",
+      "androidEquivalent": "native:system",
+      "authContract": "jwt",
+      "streamContract": "none",
+      "testCase": "TestMobileRouteContract/put_api_v1_system_security-switches"
     },
     {
       "method": "PUT",

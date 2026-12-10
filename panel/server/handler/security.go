@@ -157,13 +157,20 @@ func (h *SecurityHandler) AddIPWhitelist(c *gin.Context) {
 		response.BadRequest(c, "该 IP 或网段已在白名单中")
 		return
 	}
+	recordAudit(c, service.AuditIPWhitelistAdd, "添加白名单 "+entry.IP)
 
 	response.Created(c, gin.H{"message": "添加成功", "data": entry.ToDict()})
 }
 
 func (h *SecurityHandler) RemoveIPWhitelist(c *gin.Context) {
 	entryID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
-	database.DB.Where("id = ?", entryID).Delete(&model.IPWhitelist{})
+	// 先读出这一条，审计里要写删的是哪个 IP；读不到时删除照旧执行（响应保持原样），只是不记审计
+	var entry model.IPWhitelist
+	found := database.DB.First(&entry, entryID).Error == nil
+	result := database.DB.Where("id = ?", entryID).Delete(&model.IPWhitelist{})
+	if found && result.Error == nil && result.RowsAffected > 0 {
+		recordAudit(c, service.AuditIPWhitelistRemove, "删除白名单 "+entry.IP)
+	}
 	response.Success(c, gin.H{"message": "删除成功"})
 }
 
@@ -211,6 +218,9 @@ func (h *SecurityHandler) LoginStats(c *gin.Context) {
 
 func (h *SecurityHandler) ClearLoginLogs(c *gin.Context) {
 	result := database.DB.Where("1 = 1").Delete(&model.LoginLog{})
+	if result.Error == nil {
+		recordAudit(c, service.AuditLoginLogsClear, fmt.Sprintf("清空登录日志 %d 条", result.RowsAffected))
+	}
 	response.Success(c, gin.H{
 		"message": fmt.Sprintf("已清除 %d 条登录日志", result.RowsAffected),
 	})
@@ -221,6 +231,14 @@ func (h *SecurityHandler) Setup2FA(c *gin.Context) {
 	var user model.User
 	if err := database.DB.Where("username = ?", username).First(&user).Error; err != nil {
 		response.NotFound(c, "用户不存在")
+		return
+	}
+
+	// SetupTwoFactor 会把记录重置成「新密钥 + 未启用」：如果放任已启用的账号再调一次，
+	// 只凭一个登录会话、不用动态码就能把两步验证悄悄关掉，绕过 Disable2FA 的验码。
+	// 网页和 APP 都只在未启用时才显示「设置」按钮，所以这里直接拒绝，要重新绑定先走关闭流程。
+	if service.IsTwoFactorEnabled(user.ID) {
+		response.BadRequest(c, "两步验证已启用，如需重新绑定请先关闭")
 		return
 	}
 
@@ -258,6 +276,7 @@ func (h *SecurityHandler) Verify2FA(c *gin.Context) {
 		response.BadRequest(c, err.Error())
 		return
 	}
+	recordAudit(c, service.AuditTwoFactorEnable, "开启了两步验证")
 
 	response.Success(c, gin.H{"message": "2FA 已启用"})
 }
@@ -294,6 +313,7 @@ func (h *SecurityHandler) Disable2FA(c *gin.Context) {
 	}
 
 	service.DisableTwoFactor(user.ID)
+	recordAudit(c, service.AuditTwoFactorDisable, "关闭了两步验证")
 	response.Success(c, gin.H{"message": "2FA 已禁用"})
 }
 
@@ -328,5 +348,12 @@ func (h *SecurityHandler) RegisterRoutes(r *gin.RouterGroup) {
 		security.POST("/2fa/verify", h.Verify2FA)
 		security.DELETE("/2fa", h.Disable2FA)
 		security.GET("/2fa/status", h.Get2FAStatus)
+
+		// 通行密钥（issue #175）：任何角色都能管自己的，只能看 / 改 / 删自己的行
+		security.GET("/passkeys", h.ListPasskeys)
+		security.POST("/passkeys/register/begin", h.PasskeyRegisterBegin)
+		security.POST("/passkeys/register/finish", h.PasskeyRegisterFinish)
+		security.PUT("/passkeys/:id", h.RenamePasskey)
+		security.DELETE("/passkeys/:id", h.DeletePasskey)
 	}
 }

@@ -8,17 +8,17 @@
 
 呆呆面板 Android 本机版在非 Root Android 上提供任务、脚本、日志、环境变量、订阅、依赖、通知、Open API、安全、备份和监控，并可以连接远程面板。内置 NDK 自编译 PRoot 与 Ubuntu 用户空间，可在本机使用终端、脚本和包管理，无需 Termux。安装包只从本仓库 Release 发布。
 
-当前版本：**v2.0.6**（正式版）
+当前版本：**v3.0.0**（正式版）
 
-Android versionCode：**2000060**
+Android versionCode：**3000000**
 
 默认分支：**main**
 
 ## 下载
 
-- 当前正式版：[GitHub Releases v2.0.6](https://github.com/tall-1997/daidai-panel-native/releases/tag/v2.0.6)
-- ARM64 完整版：`daidai-panel-native-2.0.6-stable-arm64.apk`
-- x86_64 版（模拟器/云手机）：`daidai-panel-native-2.0.6-stable-x86_64.apk`
+- 当前正式版：[GitHub Releases v3.0.0](https://github.com/tall-1997/daidai-panel-native/releases/tag/v3.0.0)
+- ARM64 完整版：`daidai-panel-native-3.0.0-stable-arm64.apk`
+- x86_64 版（模拟器/云手机）：`daidai-panel-native-3.0.0-stable-x86_64.apk`
 - Release 只提供安装包。应用内更新使用同版本的 `android-update.json`，不再附带 `.sha256` 文件。
 
 ## 首次登录
@@ -72,7 +72,7 @@ Android versionCode：**2000060**
 | --- | --- |
 | 默认分支 | `main` |
 | 远程开发分支 | `main` |
-| 当前正式版标签 | `v2.0.3` |
+| 当前正式版标签 | `v3.0.0` |
 | 单一版本源 | `VERSION.json` |
 | Android 应用 ID | `com.daidai.daidai_app` |
 | 最低 Android API | 24 |
@@ -108,11 +108,11 @@ Android versionCode：**2000060**
 | `panel/server/` | 本仓库保留的服务端参考实现，不编译进 Android 安装包 |
 | `panel/web/` | 本机浏览器面板 Web 前端 |
 | `runtime/` | 运行时清单、兼容矩阵和 smoke evidence |
-| `contracts/` | 移动端 API 路由契约 |
+| `contracts/` | 移动端 API 路由契约（543 条） |
 | `scripts/` | 版本、运行时、路由和发行证据工具 |
 | `.github/workflows/` | Quality、Android Build 和 Device Smoke 工作流 |
-| `docs/` | 项目架构与开发文档 |
-| `specs/` | 需求、设计和实施任务 |
+| `panel/docs/` | 上游面板的接口与发布说明文档 |
+| `app/.monkeycode/specs/` | 移动端各专项的需求、设计与实施任务 |
 
 ## 构建环境
 
@@ -317,10 +317,11 @@ gh workflow run android-release.yml \
 
 ## 项目文档
 
-- 架构：`docs/ARCHITECTURE.md`
-- 发布证据：`docs/RELEASE_EVIDENCE.md`
-- 项目索引：`docs/INDEX.md`
-- 完整需求与设计：`specs/android-modern-full-panel/`
+- 面板接口说明：`panel/docs/script-api.md`、`panel/docs/mcp.md`
+- 上游各版本发布说明：`panel/docs/release-notes/`
+- 移动端需求与设计：`app/.monkeycode/specs/`
+- 移动端 API 路由契约：`contracts/backend-api-mobile.json`
+- 更新日志：`CHANGELOG.md`
 
 ## 许可证
 

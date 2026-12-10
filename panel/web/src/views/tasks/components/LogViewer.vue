@@ -75,6 +75,9 @@ const wrap = ref(true)
 const RENDER_WINDOW_CHUNKS = 50
 const MAX_RENDERED_LINES = RENDER_WINDOW_CHUNKS * TERMINAL_RENDER_CHUNK_SIZE
 const renderWindowExpanded = ref(false)
+// 按账号过滤（v4.0.6，issue #191）：conc 每行带 `[变量名#序号] ` 前缀，选中某个序号只看该账号的行。
+// null = 全部。只在新会话（打开弹窗 / 换任务）时复位，重连、跑完后重拉完整日志都保留用户的选择。
+const accountFilter = ref<number | null>(null)
 const { dialogFullscreen } = useResponsive()
 let eventSource: EventStreamConnection | null = null
 let pendingSseChunks: string[] = []
@@ -119,7 +122,7 @@ let waitingPollCount = 0
 // C-log-follow-4 ②：等待链（keepWaitingForPendingTask / 排队轮询 pollPendingTaskUntilRunning）查到任务已在运行、
 // 从轮询切回实时 SSE 之后置 true；流里收到真实数据、或重新打开 / 切换任务起新会话时复位。
 // 作用是「一次等待里只切一次」，防的是「日志行已建、日志文件还没写出第一行」这个窗口：
-// 没有 TinyLog 的运行任务（conc / SuppressLiveOutput）切回流后，服务端运行中分支要空等约 60s 才回 done:finished
+// 没有 TinyLog 的运行任务（v4.0.5 起 conc 也有实时日志、不再有抑制输出的模式，只剩状态停在运行中却没建实时日志的异常情况）切回流后，服务端运行中分支要空等约 60s 才回 done:finished
 // （server/handler/log.go）；收口时 latest-log 回退读日志文件，文件还是空的就又落回等待链，不设闸会每轮再切一次、再空等 60s。
 // 文件写出第一行后（执行器一开跑就写「=== 开始执行 ===」），latest-log 拿得到正文、渲染后不再进等待链，这道闸就用不上了。
 let waitingSwitchedToStream = false
@@ -153,20 +156,41 @@ const hasLogs = computed(() => {
   return !logBuffer.isEmpty
 })
 
+// 出现过的账号序号；缓冲区没出现新序号时返回同一个数组，不会白白触发过滤条重渲染
+const accountTags = computed(() => {
+  void logRevision.value
+  return logBuffer.accountTags()
+})
+
+// 实际生效的过滤：至少 2 个序号才显示过滤条；序号暂时不在了（跑完后重拉完整日志、正文刚被清空）
+// 就先按「全部」显示，免得过滤条藏起来了正文却还被过滤、用户没法切回去。
+const activeAccountFilter = computed(() => {
+  const tag = accountFilter.value
+  if (tag === null || accountTags.value.length < 2 || !accountTags.value.includes(tag)) return null
+  return tag
+})
+
 const renderChunks = computed(() => {
   void logRevision.value
-  return logBuffer.visibleChunks(activeRenderWindow.value)
+  return logBuffer.visibleChunks(activeRenderWindow.value, activeAccountFilter.value)
 })
 
 const omittedLineCount = computed(() => {
   void logRevision.value
-  return logBuffer.omittedLineCount(activeRenderWindow.value)
+  return logBuffer.omittedLineCount(activeRenderWindow.value, activeAccountFilter.value)
 })
 
 const pendingLineHtml = computed(() => {
   void logRevision.value
-  return logBuffer.pendingLineHtml()
+  return logBuffer.pendingLineHtml(activeAccountFilter.value)
 })
+
+function selectAccountFilter(tag: number | null) {
+  if (accountFilter.value === tag) return
+  accountFilter.value = tag
+  // 换过滤后正文整个换了一份，跟随中就贴到最新，暂停时由 useLogAutoFollow 自己判定不动
+  follow.onContentChange()
+}
 
 const lineCount = computed(() => {
   void logRevision.value
@@ -338,6 +362,8 @@ async function startStream(isReconnect = false) {
     // 等日志的轮询次数同理，只在一次会话内累计
     waitingPollCount = 0
     waitingSwitchedToStream = false
+    // 新会话（打开弹窗 / 换任务）过滤复位为「全部」；重连不复位，用户正盯着某个账号
+    accountFilter.value = null
     // 运行态先「未判定」：正文此刻为空，先停在顶部，等收到第一个信号再定性为运行/未运行。
     // 用 begin(false) 而不是 end()：begin(false) 会把 following 明确重置为 false，
     // 避免沿用上一次查看留下的跟随态（end() 只冻结、不重置 following）。
@@ -552,6 +578,8 @@ async function loadLatestOnly() {
   // 避免这里读到一份旧快照（TTL 之外还多一道保险）。
   dropPrefetchedLatestLog()
   resetLogOutput()
+  // 一次性拉取也是新会话，过滤复位为「全部」
+  accountFilter.value = null
   done.value = true
   error.value = null
   emptyMessage.value = null
@@ -1062,7 +1090,7 @@ function handleClose() {
               aria-label="切换换行"
             >
               <el-icon :size="15"><Switch /></el-icon>
-              <span class="tool-btn-label">Wrap</span>
+              <span class="tool-btn-label tool-btn-label--wrap">Wrap</span>
             </button>
           </el-tooltip>
           <el-tooltip content="复制全部" placement="bottom">
@@ -1085,6 +1113,28 @@ function handleClose() {
     </template>
 
     <div class="viewer-body" :class="fontSizeClass">
+      <!-- 按账号过滤（v4.0.6，issue #191）：conc 输出里出现 ≥2 个不同序号才显示。
+           桌面端按钮换行排，最多约两行高，序号再多（如 20 个账号）就在条内纵向滚动；
+           移动端（≤768px）单行横向滑动。复制 / 下载仍是完整日志。 -->
+      <div v-if="accountTags.length >= 2" class="viewer-account-filter" role="group" aria-label="按账号过滤日志">
+        <span class="viewer-account-filter-label">账号</span>
+        <button
+          type="button"
+          class="viewer-account-chip"
+          :class="{ 'viewer-account-chip--active': activeAccountFilter === null }"
+          :aria-pressed="activeAccountFilter === null"
+          @click="selectAccountFilter(null)"
+        >全部</button>
+        <button
+          v-for="tag in accountTags"
+          :key="tag"
+          type="button"
+          class="viewer-account-chip"
+          :class="{ 'viewer-account-chip--active': activeAccountFilter === tag }"
+          :aria-pressed="activeAccountFilter === tag"
+          @click="selectAccountFilter(tag)"
+        >#{{ tag }}</button>
+      </div>
       <div ref="logContainerRef" class="viewer-log dd-log-surface" v-loading="loading">
         <div v-if="error" class="viewer-message viewer-message--error">
           <el-icon :size="22"><Warning /></el-icon>
@@ -1116,17 +1166,17 @@ function handleClose() {
       </div>
 
       <div class="viewer-statusbar">
-        <div class="viewer-statusbar-group">
+        <div class="viewer-statusbar-group viewer-statusbar-group--meta">
           <span class="viewer-statusbar-item">{{ lineCount }} 行</span>
           <span v-if="byteLabel" class="viewer-statusbar-item">{{ byteLabel }}</span>
           <span class="viewer-statusbar-item">Wrap {{ wrap ? 'ON' : 'OFF' }}</span>
         </div>
-        <div class="viewer-statusbar-group">
+        <div class="viewer-statusbar-group viewer-statusbar-group--status">
           <!-- 等日志期间沿用「实时采集中」那颗跳动的点，表示这里还在自动刷新，不是死在「暂无日志」上 -->
           <span v-if="headerState === 'waiting'" class="viewer-statusbar-item viewer-statusbar-item--live">等待日志中</span>
           <span v-else-if="props.mode === 'latest' && !error && !emptyMessage" class="viewer-statusbar-item">最近结果</span>
           <span v-else-if="!done && !error && !emptyMessage" class="viewer-statusbar-item viewer-statusbar-item--live">实时采集中</span>
-          <span v-else-if="error" class="viewer-statusbar-item viewer-statusbar-item--error">{{ error }}</span>
+          <span v-else-if="error" class="viewer-statusbar-item viewer-statusbar-item--error" :title="error">{{ error }}</span>
           <span v-else-if="emptyMessage" class="viewer-statusbar-item viewer-statusbar-item--empty">暂无日志</span>
           <span v-else class="viewer-statusbar-item">UTF-8</span>
         </div>
@@ -1150,7 +1200,7 @@ function handleClose() {
   justify-content: space-between;
   gap: 16px;
   padding: 14px 18px;
-  background: var(--el-bg-color);
+  background: var(--dd-surface-solid);
   flex-wrap: wrap;
 }
 
@@ -1173,7 +1223,7 @@ function handleClose() {
 .viewer-hero-title {
   font-size: 16px;
   font-weight: 700;
-  color: var(--el-text-color-primary);
+  color: var(--dd-text);
   margin: 0;
   letter-spacing: 0.2px;
   font-family: var(--dd-font-ui);
@@ -1186,7 +1236,7 @@ function handleClose() {
 .viewer-hero-id {
   font-family: var(--dd-font-mono);
   font-size: 11.5px;
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
   letter-spacing: 0.3px;
 }
 
@@ -1205,23 +1255,23 @@ function handleClose() {
   // #133：运行中标签改用 success 绿，与任务页 getStatusType 的「运行中 success」保持一致。
   // 等待日志态共用这一档（也是「进行中」），一并转绿。
   &--running {
-    background: color-mix(in srgb, var(--el-color-success) 14%, transparent);
-    color: var(--el-color-success);
+    background: color-mix(in srgb, var(--dd-ok) 14%, transparent);
+    color: var(--dd-ok-ink);
   }
 
   &--done {
-    background: color-mix(in srgb, #22c55e 14%, transparent);
-    color: color-mix(in srgb, #22c55e 80%, var(--el-text-color-primary));
+    background: color-mix(in srgb, var(--dd-ok) 14%, transparent);
+    color: var(--dd-ok-ink);
   }
 
   &--error {
-    background: color-mix(in srgb, var(--el-color-danger) 14%, transparent);
-    color: var(--el-color-danger);
+    background: color-mix(in srgb, var(--dd-err) 14%, transparent);
+    color: var(--dd-err-ink);
   }
 
   &--empty {
-    background: color-mix(in srgb, var(--el-color-info) 18%, transparent);
-    color: var(--el-color-info);
+    background: color-mix(in srgb, var(--dd-text-3) 18%, transparent);
+    color: var(--dd-text-2);
   }
 }
 
@@ -1230,7 +1280,7 @@ function handleClose() {
   gap: 14px;
   flex-wrap: wrap;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  color: var(--dd-text-2);
 }
 
 .viewer-hero-meta-item {
@@ -1238,7 +1288,7 @@ function handleClose() {
 
   // 「已暂停跟随」弱提示：比其它元信息更淡一点，不抢注意力
   &--paused {
-    color: var(--el-text-color-placeholder);
+    color: var(--dd-text-3);
   }
 }
 
@@ -1257,22 +1307,22 @@ function handleClose() {
 
 .status-orb--running {
   // 与头部「运行中」标签一致转为 success 绿（#133）
-  background: color-mix(in srgb, var(--el-color-success) 14%, transparent);
+  background: color-mix(in srgb, var(--dd-ok) 14%, transparent);
 }
 
 .status-orb--done {
-  background: color-mix(in srgb, #22c55e 14%, transparent);
-  color: color-mix(in srgb, #22c55e 80%, var(--el-text-color-primary));
+  background: color-mix(in srgb, var(--dd-ok) 14%, transparent);
+  color: var(--dd-ok-ink);
 }
 
 .status-orb--error {
-  background: color-mix(in srgb, var(--el-color-danger) 14%, transparent);
-  color: var(--el-color-danger);
+  background: color-mix(in srgb, var(--dd-err) 14%, transparent);
+  color: var(--dd-err-ink);
 }
 
 .status-orb--empty {
-  background: color-mix(in srgb, var(--el-color-info) 18%, transparent);
-  color: var(--el-color-info);
+  background: color-mix(in srgb, var(--dd-text-3) 18%, transparent);
+  color: var(--dd-text-3);
 }
 
 .status-orb-core {
@@ -1282,8 +1332,7 @@ function handleClose() {
   // 方化后就是一小块色斑、看不出是状态灯。两种 shape 模式下都固定圆形，不吃 --dd-radius-* 刻度。
   border-radius: 50%;
   // 与头部「运行中」标签一致转为 success 绿（#133）
-  background: var(--el-color-success);
-  animation: orb-core 1.4s ease-in-out infinite;
+  background: var(--dd-ok);
 }
 
 .status-orb-ripple {
@@ -1291,13 +1340,25 @@ function handleClose() {
   inset: 0;
   // 涟漪是从 .status-orb 里放大出来的一层，形状必须跟底块同档，否则放大过程中会露出错位的角
   border-radius: var(--dd-radius-control);
-  background: color-mix(in srgb, var(--el-color-success) 40%, transparent);
+  background: color-mix(in srgb, var(--dd-ok) 40%, transparent);
+  // 涟漪与上面的呼吸点都是纯装饰的常驻动画：v4.0.2（#182）起只在显式丰富档播，其余档位不显示涟漪、圆点常亮
+  opacity: 0;
+}
+
+html[data-dd-motion="rich"] .status-orb-core {
+  animation: orb-core 1.4s ease-in-out infinite;
+}
+
+html[data-dd-motion="rich"] .status-orb-ripple {
+  opacity: 1;
   animation: orb-ripple 1.8s ease-out infinite;
 }
 
 .status-switch-enter-active,
 .status-switch-leave-active {
-  transition: transform 0.2s ease, opacity 0.2s ease;
+  transition:
+    transform var(--dd-motion-fast) var(--dd-ease-standard),
+    opacity var(--dd-motion-fast) var(--dd-ease-standard);
 }
 
 .status-switch-enter-from,
@@ -1321,19 +1382,22 @@ function handleClose() {
   height: 30px;
   padding: 0 10px;
   border: 1px solid var(--viewer-border-soft, var(--el-border-color-light));
-  background: var(--el-bg-color);
+  background: var(--dd-surface-solid);
   color: var(--el-text-color-regular);
   // 工具栏按钮 → control 档
   border-radius: var(--dd-radius-control);
   font-size: 12px;
   font-family: var(--dd-font-mono);
   cursor: pointer;
-  transition: color 0.15s, background 0.15s, border-color 0.15s;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover:not(:disabled):not(.tool-btn--close) {
-    color: var(--el-color-primary);
-    border-color: color-mix(in srgb, var(--el-color-primary) 40%, var(--el-border-color-light));
-    background: color-mix(in srgb, var(--el-color-primary) 6%, transparent);
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, var(--el-border-color-light));
+    background: color-mix(in srgb, var(--dd-accent) 6%, transparent);
   }
 
   &:disabled {
@@ -1342,9 +1406,9 @@ function handleClose() {
   }
 
   &--active {
-    background: color-mix(in srgb, var(--el-color-primary) 10%, transparent);
-    color: var(--el-color-primary);
-    border-color: color-mix(in srgb, var(--el-color-primary) 40%, transparent);
+    background: color-mix(in srgb, var(--dd-accent) 10%, transparent);
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, transparent);
   }
 
   &--close {
@@ -1354,14 +1418,14 @@ function handleClose() {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    color: var(--el-text-color-secondary);
+    color: var(--dd-text-2);
     border-color: transparent;
     // 34×34 的图标按钮，与 .tool-btn 同档
     border-radius: var(--dd-radius-control);
     margin-left: 6px;
     position: relative;
     overflow: hidden;
-    transition: color 0.25s;
+    transition: color var(--dd-motion-normal) var(--dd-ease-standard);
 
     .el-icon {
       position: relative;
@@ -1375,13 +1439,13 @@ function handleClose() {
       inset: 0;
       // hover 铺满的红底盖在按钮上，圆角必须跟按钮同档，否则圆角模式下四角会溢出按钮轮廓
       border-radius: var(--dd-radius-control);
-      background: var(--el-color-danger);
+      background: var(--dd-err-solid);
       opacity: 0;
-      transition: opacity 0.2s ease;
+      transition: opacity var(--dd-motion-fast) var(--dd-ease-standard);
     }
 
     &:hover:not(:disabled) {
-      color: #fff;
+      color: var(--dd-on-status);
       border-color: transparent;
       background: transparent;
 
@@ -1391,7 +1455,7 @@ function handleClose() {
     }
 
     &:focus-visible {
-      outline: 2px solid color-mix(in srgb, #ef4444 60%, transparent);
+      outline: 2px solid color-mix(in srgb, var(--dd-err) 60%, transparent);
       outline-offset: 2px;
     }
   }
@@ -1446,6 +1510,66 @@ function handleClose() {
   }
 }
 
+// 按账号过滤条（v4.0.6，issue #191）：夹在头部分隔线与日志区之间，底色、边线与底部状态栏同一套。
+// 桌面按钮换行排，最多两行高，再多就在条内纵向滚动，不会把日志区挤没；移动端见下方媒体查询改成单行横滑。
+.viewer-account-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 66px;
+  overflow-y: auto;
+  padding: 7px 22px;
+  border-bottom: 1px solid var(--viewer-border-soft, var(--el-border-color-light));
+  background: color-mix(in srgb, var(--el-fill-color-lighter) 60%, transparent);
+  flex-shrink: 0;
+}
+
+.viewer-account-filter-label {
+  flex-shrink: 0;
+  margin-right: 2px;
+  font-size: 12px;
+  color: var(--dd-text-3);
+}
+
+// 外观照头部 .tool-btn 缩一档：同样的边线、悬停与选中配色，高度 24px
+.viewer-account-chip {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--viewer-border-soft, var(--el-border-color-light));
+  background: var(--dd-surface-solid);
+  color: var(--el-text-color-regular);
+  // 按钮角色：桌面 = control 档，≤768 自动换成移动端刻度
+  border-radius: var(--dd-radius-button);
+  font-size: 12px;
+  font-family: var(--dd-font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
+
+  &:hover:not(.viewer-account-chip--active) {
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, var(--el-border-color-light));
+    background: color-mix(in srgb, var(--dd-accent) 6%, transparent);
+  }
+
+  &--active {
+    background: color-mix(in srgb, var(--dd-accent) 10%, transparent);
+    color: var(--dd-accent-ink);
+    border-color: color-mix(in srgb, var(--dd-accent) 40%, transparent);
+    font-weight: 600;
+  }
+
+  &:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--dd-accent) 60%, transparent);
+    outline-offset: 1px;
+  }
+}
+
 .viewer-log {
   flex: 1;
   min-height: 0;
@@ -1454,7 +1578,7 @@ function handleClose() {
   font-family: var(--dd-font-mono);
   font-size: var(--viewer-log-font-size, 13.5px);
   line-height: 1.65;
-  color: var(--dd-log-text-color, #e2e8f0);
+  color: var(--dd-log-text-color);
   // 🔴 保持 0，不吃令牌 —— 必须写回来压掉 global.scss 里 .dd-log-surface 的 surface 档。
   // 这块深色日志区是【贴边内嵌】的：本文件下方把 .log-viewer-dialog .el-dialog__body 的
   // padding 设成了 0，.viewer-body 也没有内边距，所以它从 header 分隔线正下方一路铺满到
@@ -1486,11 +1610,11 @@ function handleClose() {
   width: 100%;
   margin: 0 0 10px;
   padding: 6px 10px;
-  border: 1px dashed color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 32%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--dd-log-text-color) 32%, transparent);
   // 可点击的提示小块（点一下展开更多日志）→ control 档
   border-radius: var(--dd-radius-control);
-  background: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 8%, transparent);
-  color: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 70%, transparent);
+  background: color-mix(in srgb, var(--dd-log-text-color) 8%, transparent);
+  color: color-mix(in srgb, var(--dd-log-text-color) 70%, transparent);
   font-family: var(--dd-font-mono);
   font-size: 11.5px;
   letter-spacing: 0.3px;
@@ -1498,12 +1622,15 @@ function handleClose() {
   white-space: normal;
   word-break: normal;
   cursor: pointer;
-  transition: color 0.15s, background 0.15s, border-color 0.15s;
+  transition:
+    color var(--dd-motion-fast) var(--dd-ease-standard),
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
 
   &:hover {
-    color: var(--dd-log-text-color, #e2e8f0);
-    border-color: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 52%, transparent);
-    background: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 14%, transparent);
+    color: var(--dd-log-text-color);
+    border-color: color-mix(in srgb, var(--dd-log-text-color) 52%, transparent);
+    background: color-mix(in srgb, var(--dd-log-text-color) 14%, transparent);
   }
 }
 
@@ -1514,21 +1641,22 @@ function handleClose() {
   justify-content: center;
   height: 100%;
   gap: 10px;
-  color: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 55%, transparent);
+  color: color-mix(in srgb, var(--dd-log-text-color) 55%, transparent);
   font-size: 13px;
 
+  // 错误提示改用警告墨色，确保亮色日志底上可读性达标
   &--error {
-    color: color-mix(in srgb, var(--el-color-warning) 90%, transparent);
+    color: var(--dd-warn-ink);
   }
 
   &--empty {
-    color: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 70%, transparent);
+    color: color-mix(in srgb, var(--dd-log-text-color) 70%, transparent);
   }
 }
 
 .viewer-message-hint {
   font-size: 11.5px;
-  color: color-mix(in srgb, var(--dd-log-text-color, #e2e8f0) 40%, transparent);
+  color: color-mix(in srgb, var(--dd-log-text-color) 72%, transparent);
   letter-spacing: 0.2px;
 }
 
@@ -1536,10 +1664,12 @@ function handleClose() {
 .viewer-statusbar {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  gap: 10px;
   padding: 6px 22px;
   font-family: var(--dd-font-mono);
   font-size: 11px;
-  color: var(--el-text-color-placeholder);
+  color: var(--dd-text-3);
   border-top: 1px solid var(--viewer-border-soft, var(--el-border-color-light));
   background: color-mix(in srgb, var(--el-fill-color-lighter) 60%, transparent);
   flex-shrink: 0;
@@ -1547,31 +1677,52 @@ function handleClose() {
 
 .viewer-statusbar-group {
   display: inline-flex;
+  align-items: center;
   gap: 14px;
+  min-width: 0;
+
+  &--meta {
+    flex-shrink: 0;
+  }
+
+  &--status {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
 }
 
 .viewer-statusbar-item {
   letter-spacing: 0.4px;
+  white-space: nowrap;
 
   &--live {
     // #133：与头部「运行中」标签一致用 success 绿（原为 warning 橙：头部改绿之后一橙一绿，两处对不上）。
     // 「等待日志中」共用这一档，与头部等待态同样走 success。
-    color: var(--el-color-success);
+    color: var(--dd-ok-ink);
     font-weight: 600;
 
+    // 圆点闪烁只在显式丰富档（v4.0.2），其余档位常亮
     &::before {
       content: '● ';
-      animation: pulse 1.6s ease-in-out infinite;
     }
   }
 
+  // 右侧长报错单行省略，防止把左侧行数/大小信息挤出状态栏
   &--error {
-    color: var(--el-color-danger);
+    color: var(--dd-err-ink);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   &--empty {
-    color: var(--el-color-info);
+    color: var(--dd-text-3);
   }
+}
+
+html[data-dd-motion="rich"] .viewer-statusbar-item--live::before {
+  animation: pulse 1.6s ease-in-out infinite;
 }
 
 /* =============== Animations =============== */
@@ -1615,7 +1766,8 @@ function handleClose() {
     gap: 4px;
   }
 
-  .tool-btn-label {
+  // 移动端保留字号 SM/MD/LG 文本指示，仅隐藏 Wrap 文案节省工具栏空间
+  .tool-btn-label--wrap {
     display: none;
   }
 
@@ -1627,6 +1779,27 @@ function handleClose() {
 
   .viewer-log {
     padding: 14px;
+  }
+
+  // 移动端过滤条改成单行横滑：20 个账号换行会占掉好几行日志区。
+  // 隐藏滚动条、overscroll-behavior-x 用 auto，与全局 .dd-scroll-row 同一口径（不加 -webkit-overflow-scrolling）。
+  .viewer-account-filter {
+    flex-wrap: nowrap;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: auto;
+    scrollbar-width: none;
+    padding: 6px 14px;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .viewer-account-chip {
+    height: 28px;
+    padding: 0 11px;
   }
 
   .viewer-statusbar {

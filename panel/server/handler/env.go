@@ -85,6 +85,24 @@ func applyEnvNameFilters(query *gorm.DB, names []string) *gorm.DB {
 	return query.Where("name IN ?", names)
 }
 
+// applyScriptAccountScope：#187 按账号拆分（conc / desi）时，账号进程拿的是派生脚本令牌，
+// 这里按它登记的拆分范围把该变量名下不是分给它的行藏掉，其它变量名不受影响。
+// 只读接口里凡是会返回变量值的都要套一层（List、Get、Export、ExportAll、ExportFiles）；
+// 按 id 改动单行的接口（Update、Delete、Enable、Disable、MoveToTop、CancelMoveToTop）也套一层，范围外的行与不存在同样回 404。
+// by-name 与各个 batch 接口不在此列。
+// 用 ID 过滤而不是读出来再剔：分页、总数和 /:id 的 404 都自然是对的。行的值不裁剪（一行拼了多个账号的整行原样返回）。
+func applyScriptAccountScope(c *gin.Context, query *gorm.DB) *gorm.DB {
+	scope := service.LookupScriptTokenAccountScope(c.GetString("jti"))
+	if scope == nil {
+		return query
+	}
+	// 该变量名下一个都没分到（例如账号来自 config.sh）时，这个名字下的行全部看不见
+	if len(scope.AllowedIDs) == 0 {
+		return query.Where("name <> ?", scope.EnvName)
+	}
+	return query.Where("(name <> ? OR id IN ?)", scope.EnvName, scope.AllowedIDs)
+}
+
 func applyEnvGroupFilters(query *gorm.DB, groups []string) *gorm.DB {
 	if len(groups) == 0 {
 		return query
@@ -268,7 +286,7 @@ func (h *EnvHandler) List(c *gin.Context) {
 		pageSize = 20
 	}
 
-	query := orderedEnvQuery()
+	query := applyScriptAccountScope(c, orderedEnvQuery())
 
 	if keyword != "" {
 		like := "%" + keyword + "%"
@@ -333,6 +351,9 @@ func (h *EnvHandler) Create(c *gin.Context) {
 		Groups  []string `json:"groups"`
 		// 新建时可以直接标为重要（APP #16）；不传就是 false，请求与以前逐字节一致。不是布尔时整个请求 400。
 		Important bool `json:"important"`
+		// Secret 是本机版扩展：显式标记为 secret 的变量才密文落库、响应遮蔽。
+		// 不传就是普通变量（明文存 value、可回显），与上游契约一致。
+		Secret bool `json:"secret"`
 	}
 
 	var items []envItem
@@ -383,6 +404,7 @@ func (h *EnvHandler) Create(c *gin.Context) {
 		env := model.EnvVar{
 			Name:      item.Name,
 			Value:     item.Value,
+			Secret:    item.Secret,
 			Remarks:   item.Remarks,
 			Group:     normalizeEnvGroupsPayload(item.Group, item.Groups),
 			Enabled:   true,
@@ -390,7 +412,7 @@ func (h *EnvHandler) Create(c *gin.Context) {
 			Position:  nextPos,
 			Important: item.Important,
 		}
-		if err := service.SealEnvVarValue(c.Request.Context(), &env, item.Value); err != nil {
+		if err := service.SealEnvVarForWrite(c.Request.Context(), &env, item.Value); err != nil {
 			sealFailed = true
 			errors = append(errors, fmt.Sprintf("item %d: %s", i+1, err.Error()))
 			continue
@@ -604,13 +626,17 @@ type updateEnvRequest struct {
 	Position *float64 `json:"position"`
 	// Important 是「重要」标记（APP #16）：指针，不传不动；false 是合法修改（取消重要）。不是布尔时绑定就 400、什么都不写。
 	Important *bool `json:"important"`
+	// Secret 是本机版扩展：指针，不传不动。true → 值改为密文落库并遮蔽；false → 值按明文存并回显。
+	Secret *bool `json:"secret"`
 }
 
 func (h *EnvHandler) Update(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 
 	var env model.EnvVar
-	if err := database.DB.First(&env, envID).Error; err != nil {
+	// #187：派生脚本令牌改不到范围外的行，与 GET /:id 同口径回 404（空 body 原样回显整行也就拿不到）；
+	// 没有拆分范围的令牌 applyScriptAccountScope 原样返回，行为不变。
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -637,23 +663,47 @@ func (h *EnvHandler) Update(c *gin.Context) {
 			updates["name"] = newName
 		}
 	}
+	// Secret 开关先落定，值写入形态取决于它：先按请求改 env.Secret，再决定密封还是明文。
+	// 只切开关、不改值时也要把已存的形态迁移过去（明文 ↔ 密文），否则库里会同时留着 value 与 sealed。
+	secretChanged := req.Secret != nil && *req.Secret != env.Secret
+	if req.Secret != nil {
+		env.Secret = *req.Secret
+		updates["secret"] = *req.Secret
+	}
 	if req.Value != nil {
 		shouldUpdateValue := true
 		if *req.Value == service.RedactedEnvSecretValue {
+			// 遮蔽占位值表示「不修改」，否则客户端把回显的 ******** 原样回传会把真值覆盖成星号。
 			shouldUpdateValue = false
 		} else if !env.Secret && *req.Value == env.Value {
 			shouldUpdateValue = false
 		}
 		if shouldUpdateValue {
 			sealed := env
-			if err := service.SealEnvVarValue(c.Request.Context(), &sealed, *req.Value); err != nil {
+			if err := service.SealEnvVarForWrite(c.Request.Context(), &sealed, *req.Value); err != nil {
 				response.InternalError(c, "密封环境变量失败")
 				return
 			}
 			updates["value"] = sealed.Value
-			updates["secret"] = sealed.Secret
 			updates["sealed"] = sealed.Sealed
 		}
+	} else if secretChanged {
+		// 只切 secret 开关：把当前已存的明文/密文按新形态重写一遍。
+		current, err := service.OpenEnvVarValueStrict(c.Request.Context(), &env)
+		if err != nil {
+			response.InternalError(c, "读取环境变量失败")
+			return
+		}
+		migrated := env
+		// 下面按新形态重新密封/解密，先复位取值来源，避免 OpenEnvVarValueStrict 看到旧形态。
+		migrated.Value = current
+		migrated.Sealed = ""
+		if err := service.SealEnvVarForWrite(c.Request.Context(), &migrated, current); err != nil {
+			response.InternalError(c, "密封环境变量失败")
+			return
+		}
+		updates["value"] = migrated.Value
+		updates["sealed"] = migrated.Sealed
 	}
 	if req.Remarks != nil && *req.Remarks != env.Remarks {
 		updates["remarks"] = *req.Remarks
@@ -708,6 +758,16 @@ func (h *EnvHandler) Update(c *gin.Context) {
 
 func (h *EnvHandler) Delete(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
+	// #187：带拆分范围的派生脚本令牌删不到范围外的行，与 GET /:id 同口径回 404。
+	// 不存在的 id 对它也回 404，否则「范围外回 404、不存在回 200」会暴露范围外的行存在。
+	// 没有拆分范围的令牌不走这段，照旧不管行在不在都回「删除成功」。
+	if service.LookupScriptTokenAccountScope(c.GetString("jti")) != nil {
+		var env model.EnvVar
+		if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
+			response.NotFound(c, "环境变量不存在")
+			return
+		}
+	}
 	database.DB.Where("id = ?", envID).Delete(&model.EnvVar{})
 	response.Success(c, gin.H{"message": "删除成功"})
 }
@@ -721,7 +781,8 @@ func (h *EnvHandler) Get(c *gin.Context) {
 	}
 
 	var env model.EnvVar
-	if err := database.DB.First(&env, uint(envID)).Error; err != nil {
+	// #187：派生脚本令牌看不见的行与不存在同样回 404
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, uint(envID)).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -732,7 +793,8 @@ func (h *EnvHandler) Get(c *gin.Context) {
 func (h *EnvHandler) Enable(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, envID).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -747,7 +809,8 @@ func (h *EnvHandler) Enable(c *gin.Context) {
 func (h *EnvHandler) Disable(c *gin.Context) {
 	envID, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, envID).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, envID).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -1000,7 +1063,7 @@ func applyEnvExportIDs(query *gorm.DB, ids []uint) *gorm.DB {
 
 func (h *EnvHandler) Export(c *gin.Context) {
 	var envs []model.EnvVar
-	query := applyEnvExportIDs(orderedEnvQuery(), parseEnvExportIDs(c.Query("ids")))
+	query := applyEnvExportIDs(applyScriptAccountScope(c, orderedEnvQuery()), parseEnvExportIDs(c.Query("ids")))
 	query.Where("enabled = ?", true).Find(&envs)
 
 	data := make(map[string]string)
@@ -1017,7 +1080,7 @@ func (h *EnvHandler) Export(c *gin.Context) {
 
 func (h *EnvHandler) ExportAll(c *gin.Context) {
 	var envs []model.EnvVar
-	applyEnvExportIDs(orderedEnvQuery(), parseEnvExportIDs(c.Query("ids"))).Find(&envs)
+	applyEnvExportIDs(applyScriptAccountScope(c, orderedEnvQuery()), parseEnvExportIDs(c.Query("ids"))).Find(&envs)
 
 	data := make([]map[string]interface{}, len(envs))
 	for i, e := range envs {
@@ -1054,7 +1117,7 @@ func (h *EnvHandler) ExportFiles(c *gin.Context) {
 		req.Format = "all"
 	}
 
-	query := applyEnvExportIDs(orderedEnvQuery(), req.IDs)
+	query := applyEnvExportIDs(applyScriptAccountScope(c, orderedEnvQuery()), req.IDs)
 	if len(req.IDs) == 0 && req.EnabledOnly != nil && *req.EnabledOnly {
 		query = query.Where("enabled = ?", true)
 	}
@@ -1200,6 +1263,9 @@ func (h *EnvHandler) Import(c *gin.Context) {
 		// 「重要」标记只认 JSON 布尔 true（APP #16），字符串 "true" 不算，与下面读 enabled 的口径一致。
 		// merge 命中已有变量时只升不降，见下方。
 		important, _ := item["important"].(bool)
+		// 本机版扩展：导入文件里显式带 "secret": true 的条目才密文落库、响应遮蔽；
+		// 其余按普通变量明文存（与上游契约一致，导出再导入能正常回显）。
+		secret, _ := item["secret"].(bool)
 
 		enabled := true
 		if statusVal, ok := item["status"].(float64); ok {
@@ -1216,7 +1282,7 @@ func (h *EnvHandler) Import(c *gin.Context) {
 			var existing model.EnvVar
 			if database.DB.Where("name = ? AND remarks = ?", name, remarks).First(&existing).Error == nil {
 				sealed := existing
-				if err := service.SealEnvVarValue(c.Request.Context(), &sealed, value); err != nil {
+				if err := service.SealEnvVarForWrite(c.Request.Context(), &sealed, value); err != nil {
 					errors = append(errors, fmt.Sprintf("第 %d 项: %s", i+1, err.Error()))
 					continue
 				}
@@ -1291,6 +1357,7 @@ func (h *EnvHandler) Import(c *gin.Context) {
 		env := model.EnvVar{
 			Name:      name,
 			Value:     value,
+			Secret:    secret,
 			Remarks:   remarks,
 			Group:     group,
 			Enabled:   enabled,
@@ -1299,7 +1366,7 @@ func (h *EnvHandler) Import(c *gin.Context) {
 			// 新建的行（merge 没命中、replace 清空后）按文件原样写「重要」标记。
 			Important: important,
 		}
-		if err := service.SealEnvVarValue(c.Request.Context(), &env, value); err != nil {
+		if err := service.SealEnvVarForWrite(c.Request.Context(), &env, value); err != nil {
 			errors = append(errors, fmt.Sprintf("item %d: %s", i+1, err.Error()))
 			continue
 		}
@@ -1346,7 +1413,8 @@ func (h *EnvHandler) Import(c *gin.Context) {
 func (h *EnvHandler) MoveToTop(c *gin.Context) {
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, id).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, id).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}
@@ -1371,7 +1439,8 @@ func (h *EnvHandler) MoveToTop(c *gin.Context) {
 func (h *EnvHandler) CancelMoveToTop(c *gin.Context) {
 	id, _ := strconv.ParseUint(c.Param("id"), 10, 32)
 	var env model.EnvVar
-	if err := database.DB.First(&env, id).Error; err != nil {
+	// #187：派生脚本令牌范围外的行当作不存在
+	if err := applyScriptAccountScope(c, database.DB.Model(&model.EnvVar{})).First(&env, id).Error; err != nil {
 		response.NotFound(c, "环境变量不存在")
 		return
 	}

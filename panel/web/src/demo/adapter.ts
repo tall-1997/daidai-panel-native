@@ -10,14 +10,20 @@ import {
   appendEnvToSortBucket,
   appendTaskRunLog,
   archiveDemoLogs,
+  buildAttention,
   buildDashboard,
   buildLogContent,
+  buildRecentRuns,
+  buildRunningTasks,
   buildScriptList,
   buildScriptTree,
   buildSystemBadges,
   buildSystemStats,
   buildTaskGroups,
+  buildTaskHealth,
   buildTaskLabels,
+  buildUpcoming,
+  clampQueryInt,
   db,
   estimateNextRun,
   executeDemoTaskScriptDeletion,
@@ -29,6 +35,7 @@ import {
   isTaskActiveStatus,
   isValidEnvName,
   joinEnvGroups,
+  markAttentionRead,
   nextEnvPosition,
   nextId,
   nextRunTimes,
@@ -247,11 +254,12 @@ function notFound(message: string): never {
  * 只给「服务端在同一处也会回 400」的地方用，文案逐字抄服务端；
  * 别拿它顶替 blocked() —— 那是「演示环境做不了」，会额外弹一条 warning。
  */
-function badRequest(message: string): never {
+function badRequest(message: string, code?: string): never {
   throw new AxiosError(message, 'ERR_BAD_REQUEST', undefined, null, {
     status: 400,
     statusText: 'Bad Request',
-    data: { error: message },
+    // 服务端带错误码的 400（例如安全开关接口的 password_required）把 code 一起给，前端要按它分支
+    data: code ? { error: message, code } : { error: message },
     headers: {},
     config: { headers: {} },
   } as unknown as AxiosResponse)
@@ -640,6 +648,18 @@ route('GET', '/system/dashboard', (ctx) => ({ data: buildDashboard(ctx.params) }
 route('GET', '/system/stats', () => ({ data: buildSystemStats() }))
 // 侧栏角标：同样是现算的，访客运行任务后运行中角标会真的跳动
 route('GET', '/system/badges', () => ({ data: buildSystemBadges() }))
+// v4.0「需要关注」：同样现算（连续失败的任务、拉取失败的订阅、安装失败的依赖），响应没有 data 包装
+route('GET', '/system/attention', () => buildAttention())
+// #186 标记已读：已读集合存在 db.ts 的内存里，刷新页面即清空
+route('POST', '/system/attention/read', (ctx) => {
+  // 请求体回传客户端看到的条目 { items: [{ key, at, level }] }，服务端只记版本对得上的
+  const body = bodyObject(ctx)
+  const items = Array.isArray(body.items)
+    ? body.items.map((item: any) => ({ key: String(item?.key ?? ''), at: String(item?.at ?? ''), level: String(item?.level ?? '') }))
+    : []
+  if (items.length === 0) badRequest('请指定要标记已读的条目')
+  return { marked: markAttentionRead(items) }
+})
 
 // 类型是 SystemHealthSnapshot，页面直接读 .items，走兜底体会拿到 undefined
 function healthSnapshot() {
@@ -780,6 +800,8 @@ route('GET', '/system/check-update', () => ({
 //      因为 useSettingsSecurity 的 doRestart() 把 restart 的异常 try/catch 吞掉了，
 //      光靠这里的 403【拦不住它】，它照样会往下调到轮询。
 route('POST', '/system/update', () => blocked())
+// 上传更新包（#189）：演示站结构上看不到入口（has_update 恒为 false、部署形态是 docker），拒绝理由同上
+route('POST', '/system/update/upload', () => blocked())
 route('POST', '/system/restart', () => blocked())
 route('POST', '/system/stop', () => blocked())
 route('POST', '/system/restore', () => blocked())
@@ -823,6 +845,9 @@ route('GET', '/system/console/meta', () => ({
   distribution: 'alpine',
   // 与配置项 console_timeout_minutes 的注册默认值一致
   timeout_minutes: 30,
+  // v4.0.4：跟着演示库里的 console_enabled 走（设置页「任务运行」卡能切）。
+  // 访客看不到差别：available=false 的红色 alert 优先于「未开启」的说明，输入区照样整排禁用
+  enabled: db().configs['console_enabled']?.value === 'true',
 }))
 
 /**
@@ -861,6 +886,48 @@ route('GET', '/system/console/run/:runId/logs', () => ({
 }))
 route('PUT', '/system/console/run/:runId/stop', () => ({ message: '已停止' }))
 route('DELETE', '/system/console/run/:runId', () => ({ message: '已清除' }))
+
+// ---- 「后台进程」页（#176，admin-only 的 /system/processes） -------------------
+/**
+ * 演示站没有真实进程，给一条「任务里 setsid nohup 拉起、已脱离任务」的样例行，让页面不是空的。
+ * 挂在演示数据里第一个任务上；任务名、ID 都从 db 里取，点任务名能跳到定时任务页定位到它。
+ * scope=all 时再多一条非任务进程，和后端「全部进程」的形状一致。
+ * 结束进程一律 blocked()：演示站没有可结束的东西，给 200 等于宣称结束成功。
+ */
+route('GET', '/system/processes', (ctx) => {
+  const scope = ctx.params['scope'] === 'all' ? 'all' : 'task'
+  const task = db().tasks[0]
+  const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3600 * 1000).toISOString()
+  const rows: Array<Record<string, unknown>> = []
+  if (task) {
+    rows.push({
+      pid: 4312,
+      pgid: 4312,
+      task_id: task.id,
+      task_name: task.name,
+      cmdline: 'python3 -u keepalive_bot.py --daemon',
+      started_at: hoursAgo(3),
+      rss_bytes: 48 * 1024 * 1024,
+      state: 'detached',
+      start_ticks: 1234567,
+    })
+  }
+  if (scope === 'all') {
+    rows.push({
+      pid: 58,
+      pgid: 1,
+      task_id: null,
+      task_name: '',
+      cmdline: 'nginx: master process nginx -g daemon off;',
+      started_at: hoursAgo(148),
+      rss_bytes: 6 * 1024 * 1024,
+      state: 'other',
+      start_ticks: 2048,
+    })
+  }
+  return { data: rows, supported: true, all_supported: true, scope }
+})
+route('POST', '/system/processes/kill', () => blocked())
 
 // ===========================================================================
 // 系统配置（/configs）
@@ -926,6 +993,46 @@ route('DELETE', '/configs/:key', (ctx) => {
   const key = ctx.vars['key'] ?? ''
   delete db().configs[key]
   return { message: '配置已删除' }
+})
+
+/**
+ * v4.0.4 安全开关（MCP 三项 + 系统命令行）：PUT /system/security-switches。
+ *
+ * 照服务端的口径走一遍，让访客在设置页切开关时看到的流程与真实面板一致：
+ *   - 有一项从关变开就要密码（演示站的 2FA 状态恒为未开启，所以不要验证码）；演示站没有真实密码，任意非空都算对；
+ *   - 依赖关系：开写入要先开 MCP，开执行要先开写入；关父开关时子开关一并关掉；
+ *   - 返回四项的最终状态。
+ * 不推送安全提醒、不写审计：演示站没有通知渠道，审计列表是固定剧本。
+ */
+route('PUT', '/system/security-switches', (ctx) => {
+  const body = bodyObject(ctx)
+  const keys = ['mcp_enabled', 'mcp_allow_mutations', 'mcp_allow_exec', 'console_enabled'] as const
+  const current: Record<(typeof keys)[number], boolean> = {
+    mcp_enabled: false,
+    mcp_allow_mutations: false,
+    mcp_allow_exec: false,
+    console_enabled: false,
+  }
+  for (const key of keys) current[key] = db().configs[key]?.value === 'true'
+
+  const next = { ...current }
+  for (const key of keys) {
+    if (typeof body[key] === 'boolean') next[key] = body[key]
+  }
+  // 关父开关时子开关一并关掉（与服务端同口径）
+  if (current.mcp_enabled && !next.mcp_enabled) {
+    next.mcp_allow_mutations = false
+    next.mcp_allow_exec = false
+  }
+  if (current.mcp_allow_mutations && !next.mcp_allow_mutations) next.mcp_allow_exec = false
+  if (next.mcp_allow_mutations && !next.mcp_enabled) badRequest('请先开启 MCP 服务', 'invalid_switch_combo')
+  if (next.mcp_allow_exec && !next.mcp_allow_mutations) badRequest('请先开启允许写入', 'invalid_switch_combo')
+
+  const enabling = keys.some((key) => !current[key] && next[key])
+  if (enabling && !String(body['password'] ?? '')) badRequest('请输入当前登录密码', 'password_required')
+
+  for (const key of keys) setConfigValue(key, next[key] ? 'true' : 'false')
+  return { message: '已保存', data: next }
 })
 
 // ===========================================================================
@@ -1118,6 +1225,24 @@ route('GET', '/tasks/groups', () => buildTaskGroups())
 // 不铺的话会落进兜底体 {data:[]}：任务表单与「批量添加标签」按「没有候选」静默处理，演示站上就看不到已有标签。
 // 口径见 db.ts 的 buildTaskLabels。
 route('GET', '/tasks/labels', () => buildTaskLabels())
+
+// ---- v4.0 任务洞察（响应都没有 data 包装，口径见 db.ts 里各 build* 的注释）----
+// 三个都是静态路径，进 exactRoutes，不会被 /tasks/:id 抢走；写在这里是沿用「静态段写在 /:id 前面」的约定。
+route('GET', '/tasks/upcoming', (ctx) => buildUpcoming(ctx.params))
+route('GET', '/tasks/running', () => buildRunningTasks())
+route('GET', '/tasks/recent-runs', (ctx) => {
+  // ids 的校验与文案逐字抄服务端 TaskHandler.RecentRuns：格式错或超过 100 个回 400，重复的只算一次
+  const ids: number[] = []
+  for (const part of (ctx.params['ids'] ?? '').split(',')) {
+    const text = part.trim()
+    if (!text) continue
+    const id = /^\d+$/.test(text) ? Number(text) : 0
+    if (!id) badRequest('ids 格式无效，应为逗号分隔的任务 ID')
+    if (!ids.includes(id)) ids.push(id)
+  }
+  if (ids.length > 100) badRequest('ids 一次最多 100 个')
+  return buildRecentRuns(ids, clampQueryInt(ctx.params['limit'], 20, 1, 30))
+})
 
 route('POST', '/tasks/views', (ctx) => {
   const body = bodyObject(ctx)
@@ -1522,6 +1647,8 @@ route('GET', '/tasks/:id/live-logs', (ctx) => {
     status: task.status,
   }
 })
+
+route('GET', '/tasks/:id/health', (ctx) => buildTaskHealth(requireTask(ctx).id, ctx.params))
 
 route('GET', '/tasks/:id/stats', (ctx) => {
   const task = requireTask(ctx)
@@ -2640,7 +2767,7 @@ route('POST', '/open-api/apps/:id/task-trigger-link', (ctx) => {
       task_id: task.id,
       task_name: task.name,
       app_name: app.name,
-      notice: '该链接长期有效且无需登录，请只配置到企业微信应用菜单里；需要作废时调用「作废全部触发链接」',
+      notice: '该链接长期有效且无需登录，请只配置到企业微信应用菜单里；需要作废时调用「作废全部触发链接」。禁用 / 删除签发它的应用，或禁用任务，链接随即失效',
     },
   }
 })
@@ -2874,7 +3001,26 @@ route('DELETE', '/security/ip-whitelist/:id', (ctx) => {
   return { message: '删除成功' }
 })
 
-route('GET', '/security/audit-logs', (ctx) => paginate([], ctx.params))
+// 审计日志的演示数据：几条典型的敏感操作，时间按「现在」往前推；按 action 筛选与真实接口同口径（精确匹配）。
+// 配置修改只写键名不写值；v4.0.4 起执行系统命令记的是完整命令（第 9 条是一条长命令，演示列表里的省略与「查看全部」）。
+route('GET', '/security/audit-logs', (ctx) => {
+  const now = Date.now()
+  const ago = (minutes: number) => new Date(now - minutes * 60_000).toISOString()
+  const rows = [
+    { id: 10, user_id: 1, username: 'demo', action: 'security_switch.update', detail: '关闭了系统命令行', ip: '192.168.1.20', created_at: ago(3) },
+    { id: 9, user_id: 1, username: 'demo', action: 'console.run', detail: 'cd /app/Dumb-Panel/scripts && for f in $(ls *.py); do echo "== $f =="; python3 -m py_compile "$f" && echo ok || echo "语法错误：$f"; done; pip3 list --outdated --format=columns 2>/dev/null | head -n 50; df -h /app; du -sh /app/Dumb-Panel/scripts/* | sort -rh | head -n 20', ip: '192.168.1.20', created_at: ago(4) },
+    { id: 8, user_id: 1, username: 'demo', action: 'config.update', detail: '修改配置项：panel_title, proxy_url', ip: '192.168.1.20', created_at: ago(6) },
+    { id: 7, user_id: 1, username: 'demo', action: 'console.run', detail: 'pip3 list --outdated', ip: '192.168.1.20', created_at: ago(25) },
+    { id: 6, user_id: null, username: '应用:备份脚本（3f9a1c7e5b2d4a60）', action: 'backup.create', detail: '创建备份 backup_20260601.tgz', ip: '127.0.0.1', created_at: ago(180) },
+    { id: 5, user_id: 1, username: 'demo', action: 'backup.download', detail: '下载备份 backup_20260601.tgz', ip: '192.168.1.20', created_at: ago(175) },
+    { id: 4, user_id: 1, username: 'demo', action: 'open_app.create', detail: '新建应用 备份脚本（scope：backup）', ip: '192.168.1.20', created_at: ago(60 * 26) },
+    { id: 3, user_id: 1, username: 'demo', action: 'user.update', detail: '修改用户 viewer：禁用', ip: '192.168.1.20', created_at: ago(60 * 30) },
+    { id: 2, user_id: 1, username: 'demo', action: '2fa.enable', detail: '开启了两步验证', ip: '192.168.1.20', created_at: ago(60 * 50) },
+    { id: 1, user_id: 1, username: 'demo', action: 'password.change', detail: '修改了自己的登录密码', ip: '192.168.1.20', created_at: ago(60 * 52) },
+  ]
+  const action = String(ctx.params['action'] ?? '')
+  return paginate(action ? rows.filter((row) => row.action === action) : rows, ctx.params)
+})
 route('GET', '/security/login-stats', () => ({ data: { total: db().loginLogs.length, success: db().loginLogs.filter((row) => row.status === 0).length } }))
 
 // 2FA 的完整链路（开启 → 退出 → 重新登录看到 TOTP 弹窗）属于 R2 里「不额外设计就被演示到」
@@ -2888,6 +3034,16 @@ route('POST', '/security/2fa/setup', () => ({
 }))
 route('POST', '/security/2fa/verify', () => blocked('演示环境无法校验动态验证码'))
 route('DELETE', '/security/2fa', () => ({ message: '已关闭两步验证' }))
+
+// 通行密钥（#175）：演示站没有真实后端做签名校验，列表恒为空，其余一律拒掉；
+// 只保证登录页 / 设置页 / 个人资料页上的按钮点了有明确提示，不落进「未铺设的端点」兜底
+route('GET', '/security/passkeys', () => ({ data: [] }))
+route('POST', '/security/passkeys/register/begin', () => blocked('演示环境不支持通行密钥'))
+route('POST', '/security/passkeys/register/finish', () => blocked('演示环境不支持通行密钥'))
+route('PUT', '/security/passkeys/:id', () => blocked('演示环境不支持通行密钥'))
+route('DELETE', '/security/passkeys/:id', () => blocked('演示环境不支持通行密钥'))
+route('POST', '/auth/passkey/login/begin', () => blocked('演示环境不支持通行密钥'))
+route('POST', '/auth/passkey/login/finish', () => blocked('演示环境不支持通行密钥'))
 
 // ===========================================================================
 // 依赖管理 / Android 运行时

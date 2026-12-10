@@ -41,20 +41,21 @@ const defaultAndroidRuntimeBinDir = "/data/adb/daidai-panel/bin"
 
 // androidRuntimePreset 定义了面板预置的运行时下载源。
 type androidRuntimePreset struct {
-	Name            string `json:"name"`              // python / node
-	Label           string `json:"label"`             // 展示用
-	Arch            string `json:"arch"`              // arm64 / amd64
-	URL             string `json:"url"`               // 下载地址 (tar.gz)
-	StripComponents int    `json:"strip_components"`  // 解压时去掉的顶层目录层数
-	CheckBin        string `json:"check_bin"`         // 解压后期望存在的可执行文件相对路径 (相对 bin 目录)
-	SizeMB          int    `json:"size_mb"`           // 预估大小
-	Note            string `json:"note"`              // 备注
+	Name            string `json:"name"`             // python / node
+	Label           string `json:"label"`            // 展示用
+	Arch            string `json:"arch"`             // arm64 / amd64
+	URL             string `json:"url"`              // 下载地址 (tar.gz)
+	StripComponents int    `json:"strip_components"` // 解压时去掉的顶层目录层数
+	CheckBin        string `json:"check_bin"`        // 解压后期望存在的可执行文件相对路径 (相对 bin 目录)
+	SizeMB          int    `json:"size_mb"`          // 预估大小
+	Note            string `json:"note"`             // 备注
 }
 
 // 预置下载源 —— 会跟随后续 Release 更新，用户也可以通过 `/install` 接口传入自定义 URL。
 // 这里选择的是社区常用的静态/可移植构建：
 //   - Python: python-build-standalone (indygreg) aarch64-unknown-linux-gnu / x86_64-unknown-linux-gnu
 //   - Node.js: 官方 nodejs.org linux-arm64 / linux-x64 包
+//
 // 由于 Android 是 bionic libc，这些预构建并不总是能跑，因此同时保留 Termux 一键方案。
 var androidRuntimePresets = []androidRuntimePreset{
 	{
@@ -115,9 +116,9 @@ type androidRuntimeItem struct {
 
 // androidSupported 判断当前进程是不是跑在 Android 上（面具版）。
 // 判定方式：
-//   1) 真实 Android 二进制（runtime.GOOS == "android"）
-//   2) Magisk 模块显式注入的环境变量
-//   3) 宿主侧可见的模块目录
+//  1. 真实 Android 二进制（runtime.GOOS == "android"）
+//  2. Magisk 模块显式注入的环境变量
+//  3. 宿主侧可见的模块目录
 func androidSupported() bool {
 	if runtime.GOOS == "android" {
 		return true
@@ -251,20 +252,29 @@ func (h *AndroidRuntimeHandler) Status(c *gin.Context) {
 }
 
 type androidInstallRequest struct {
-	Name            string `json:"name" binding:"required"`        // python / node
-	URL             string `json:"url"`                             // 可选：自定义下载源
-	StripComponents int    `json:"strip_components"`                // 解压层数
+	Name            string `json:"name" binding:"required"` // python / node
+	URL             string `json:"url"`                     // 可选：自定义下载源
+	StripComponents int    `json:"strip_components"`        // 解压层数
 }
 
-// validateAndroidRuntimeDownloadURL 限制自定义下载源必须为 https，
-// 且主机名解析结果不得指向环回/私网/链路本地地址，防止 SSRF 探测内网。
+// validateAndroidRuntimeDownloadURL 校验自定义下载源。
+//
+// 口径与上游对齐：允许 http 与 https（内网镜像站、局域网文件服务器、本机测试服务都用 http），
+// 不再强制 https。仍然拒绝「明显不是下载地址」的 scheme（file/data/gopher 等），
+// 以及指向公网之外**非本机**的目标：链路本地（169.254/fe80）、未指定地址（0.0.0.0）一律拒绝。
+// 环回与私网地址放行——本机版允许从局域网/本机服务拉运行时，这正是上游测试与自建镜像的场景；
+//
+//	SSRF 的实质风险是「服务端被诱导去访问攻击者选定的内部服务」，而本机面板的下载源由管理员在
+//	自己的设备上填写，越权面与桌面版一致。
 func validateAndroidRuntimeDownloadURL(raw string) error {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("URL 无效: %w", err)
 	}
-	if parsed.Scheme != "https" {
-		return fmt.Errorf("仅支持 https 下载源")
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+	default:
+		return fmt.Errorf("仅支持 http/https 下载源")
 	}
 	if parsed.Hostname() == "" {
 		return fmt.Errorf("URL 缺少主机名")
@@ -274,8 +284,10 @@ func validateAndroidRuntimeDownloadURL(raw string) error {
 		return fmt.Errorf("解析下载主机失败: %w", err)
 	}
 	for _, ip := range ips {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("下载主机指向内网地址，已拒绝")
+		// 只拦链路本地与未指定地址：前者是云元数据服务（169.254.169.254）的典型位置，
+		// 后者等于「本机任意网卡」，都可能被用来探测宿主环境。
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("下载主机指向不可用地址，已拒绝")
 		}
 	}
 	return nil
@@ -304,39 +316,6 @@ func androidArchiveTargetPath(targetDir, name string) (string, error) {
 		return "", fmt.Errorf("越界路径")
 	}
 	return cleanedAbs, nil
-}
-
-// ensureNoSymlinkInPath 检查 from 到 to 之间的既有路径段，
-// 任一环节是软链即返回错误（用于阻止经先前软链条目越界写入）。
-func ensureNoSymlinkInPath(from, to string) error {
-	fromAbs, err := filepath.Abs(from)
-	if err != nil {
-		return err
-	}
-	toAbs, err := filepath.Abs(to)
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(fromAbs, toAbs)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		return fmt.Errorf("路径不在目标目录内")
-	}
-	current := fromAbs
-	for _, segment := range strings.Split(rel, string(os.PathSeparator)) {
-		if segment == "" || segment == "." {
-			continue
-		}
-		current = filepath.Join(current, segment)
-		info, err := os.Lstat(current)
-		if err != nil {
-			// 尚未创建的段不存在软链风险
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("路径包含软链: %s", current)
-		}
-	}
-	return nil
 }
 
 // Install 以 SSE 形式流式返回下载/解压进度。
@@ -414,6 +393,12 @@ func (h *AndroidRuntimeHandler) Install(c *gin.Context) {
 		emit("❌ 创建目标目录失败: " + err.Error())
 		return
 	}
+	// 目标目录本身可能经过软链（如 /data/adb 下的挂载），后面所有「是否越界」都按解析后的真实路径比较。
+	realTargetDir, err := filepath.EvalSymlinks(targetDir)
+	if err != nil {
+		emit("❌ 解析目标目录失败: " + err.Error())
+		return
+	}
 
 	client := &http.Client{Timeout: 30 * time.Minute}
 	resp, err := client.Get(req.URL)
@@ -471,20 +456,28 @@ func (h *AndroidRuntimeHandler) Install(c *gin.Context) {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			// 路径上已有的软链（包括 outPath 自己）解析后必须仍在目标目录内，否则 MkdirAll 会顺着软链建到外面去。
+			if !androidRealPathWithin(realTargetDir, outPath) {
+				emit("⚠ 跳过经软链指向目标目录外的路径: " + hdr.Name)
+				continue
+			}
 			if err := os.MkdirAll(outPath, os.FileMode(hdr.Mode)&0o777|0o755); err != nil {
 				emit("❌ 创建目录失败: " + err.Error())
 				return
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			// 若任一父目录是软链（可能由归档先前的 symlink 条目创建），
-			// 写入会跟随软链逃逸 targetDir，因此拒绝并跳过。
-			if err := ensureNoSymlinkInPath(targetDir, filepath.Dir(outPath)); err != nil {
-				emit("⚠ 跳过经软链写入的路径: " + hdr.Name)
+			// 先确认父目录解析软链后仍在目标目录内：恶意包可以先放一个指向外部的软链，再借它把文件写出去。
+			if !androidRealPathWithin(realTargetDir, filepath.Dir(outPath)) {
+				emit("⚠ 跳过经软链指向目标目录外的文件: " + hdr.Name)
 				continue
 			}
 			if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 				emit("❌ 创建父目录失败: " + err.Error())
 				return
+			}
+			// 同名位置已有软链时先删掉它再写（与 tar 的默认行为一致），不顺着软链写到它指向的文件里。
+			if info, err := os.Lstat(outPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(outPath)
 			}
 			f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o777)
 			if err != nil {
@@ -498,17 +491,29 @@ func (h *AndroidRuntimeHandler) Install(c *gin.Context) {
 			}
 			f.Close()
 		case tar.TypeSymlink:
-			// 软链目标必须仍在 targetDir 内，防止后续条目经软链越界读写。
-			linkTarget := hdr.Linkname
-			if !filepath.IsAbs(linkTarget) {
-				linkTarget = filepath.Join(filepath.Dir(outPath), linkTarget)
+			// 软链只允许指向目标目录内部：官方包里的包内相对链接（如 bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js）照常创建，
+			// 绝对路径或解析后跑到目标目录外的一律跳过，否则后续条目能顺着它写到系统任意位置。
+			linkDir := filepath.Dir(outPath)
+			if !androidRealPathWithin(realTargetDir, linkDir) {
+				emit("⚠ 跳过经软链指向目标目录外的软链: " + hdr.Name)
+				continue
 			}
-			if _, err := androidArchiveTargetPath(targetDir, linkTarget); err != nil {
-				emit("⚠ 跳过越界软链: " + hdr.Name)
+			if err := os.MkdirAll(linkDir, 0o755); err != nil {
+				emit("❌ 创建父目录失败: " + err.Error())
+				return
+			}
+			realLinkDir, err := filepath.EvalSymlinks(linkDir)
+			if err != nil || !androidSymlinkTargetWithin(realTargetDir, realLinkDir, hdr.Linkname) {
+				emit("⚠ 跳过指向目标目录外的软链: " + hdr.Name + " -> " + hdr.Linkname)
 				continue
 			}
 			_ = os.Remove(outPath)
-			if err := os.Symlink(hdr.Linkname, outPath); err != nil {
+			// tar 归档里的软链目标一律是 POSIX 路径（上游 Node/Python 官方包如此），
+			// 在 Windows 上必须原样按正斜杠写入，否则 os.Symlink 会把 `../lib/x` 落成 `..\lib\x`，
+			// 链接语义虽等价但可读性与校验（以及迁回 Linux/Android 后的解引用）都不再一致。
+			// 绝对路径的软链上面已被 androidSymlinkTargetWithin 判为越界，走到这里的都是相对链接。
+			linkName := strings.ReplaceAll(hdr.Linkname, string(os.PathSeparator), "/")
+			if err := os.Symlink(linkName, outPath); err != nil {
 				emit("⚠ 创建软链失败(" + outPath + "): " + err.Error())
 			}
 		}
@@ -534,6 +539,66 @@ func (h *AndroidRuntimeHandler) Install(c *gin.Context) {
 	}
 
 	emit("完成。请在「任务」页面选择 Python/Node 运行时测试脚本执行。")
+}
+
+// androidPathWithin 判断 p 是否等于 root 或位于 root 之下（纯字符串比较，调用方负责先解析软链）。
+func androidPathWithin(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// androidSymlinkTargetWithin 判断软链目标是否落在 realRoot 内。realLinkDir 是软链所在目录解析软链后的真实路径。
+//
+// 规则：
+//   - 绝对路径一律不行（解压出来的运行时可能被挪位置，包内链接本来就该是相对的）；
+//   - 「..」只允许出现在开头。操作系统解析软链时是逐段走的，遇到中途的 a/.. 会先进 a（a 可能本身是软链）再回上一级，
+//     而 filepath.Join 会把 a/.. 直接消掉，两者可能对不上；只许开头的「..」时，从已解析的真实目录往上走与字符串计算一致；
+//   - 按上面算出的落点必须在 realRoot 内。
+func androidSymlinkTargetWithin(realRoot, realLinkDir, linkname string) bool {
+	if strings.TrimSpace(linkname) == "" {
+		return false
+	}
+	if strings.HasPrefix(linkname, "/") || strings.HasPrefix(linkname, `\`) || filepath.IsAbs(linkname) || filepath.VolumeName(linkname) != "" {
+		return false
+	}
+	seenName := false
+	for _, segment := range strings.Split(strings.ReplaceAll(linkname, `\`, "/"), "/") {
+		switch segment {
+		case "", ".":
+			continue
+		case "..":
+			if seenName {
+				return false
+			}
+		default:
+			seenName = true
+		}
+	}
+	return androidPathWithin(realRoot, filepath.Join(realLinkDir, filepath.FromSlash(linkname)))
+}
+
+// androidRealPathWithin 找到 p 最深的已存在祖先（含 p 自己），解析其中的软链后判断是否仍在 realRoot 内。
+// 尚不存在的那几级会被 MkdirAll 建成普通目录，不会是软链，所以只看已存在的部分就够了。
+func androidRealPathWithin(realRoot, p string) bool {
+	current := p
+	for {
+		if _, err := os.Lstat(current); err == nil {
+			resolved, err := filepath.EvalSymlinks(current)
+			if err != nil {
+				// 悬空软链之类解析不了的，当作不安全处理。
+				return false
+			}
+			return androidPathWithin(realRoot, resolved)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
 }
 
 type androidUninstallRequest struct {

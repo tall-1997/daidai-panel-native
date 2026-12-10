@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ElMessageBox } from 'element-plus'
+import { watch } from 'vue'
+import { useRoute } from 'vue-router'
 import ScriptExecutionDialogs from './components/ScriptExecutionDialogs.vue'
 import ScriptManageDialogs from './components/ScriptManageDialogs.vue'
 import ScriptsEditorPane from './components/ScriptsEditorPane.vue'
@@ -58,6 +60,7 @@ const {
   hasChanges,
   allFolders,
   loadTree,
+  loadLazyDirectory,
   handleNodeClick,
   handleSave,
   handleCreateFile,
@@ -105,6 +108,22 @@ const {
   handleRunCode,
   handleStopRunner
 } = execution
+
+// 带 ?file= 进来（任务页点脚本、删除任务弹窗里点脚本）时先关掉调试窗和代码运行器（issue #169）：
+// 页面在 keep-alive 里，调试窗开着时离开，回来时它还原样盖在新打开的脚本上，看到的仍是刚才调试的脚本。
+// 置 false 后 useScriptExecution 里现有的 watch 会顺带停止运行。
+// 不用 immediate：首次挂载时两个弹窗本来就是关的；判空规则与 useScriptWorkspace 打开文件的 watch 保持一致。
+const route = useRoute()
+watch(
+  () => route.query.file,
+  (fileParam) => {
+    if (typeof fileParam !== 'string' || !fileParam.trim()) {
+      return
+    }
+    showDebugDialog.value = false
+    showCodeRunner.value = false
+  }
+)
 
 async function handleDebugSave() {
   if (!selectedFile.value || isBinary.value) {
@@ -183,6 +202,7 @@ async function handleCancelEdit() {
         :on-open-upload="openUploadDialog"
         :on-open-code-runner="openCodeRunner"
         :on-refresh="loadTree"
+        :on-load-lazy-dir="loadLazyDirectory"
         :on-node-click="handleNodeClick"
         :on-node-drop="handleNodeDrop"
         :on-open-rename="openRename"
@@ -286,7 +306,7 @@ async function handleCancelEdit() {
 
 <style scoped lang="scss">
 .scripts-page {
-  --scripts-accent: #3b82f6;
+  --scripts-accent: var(--dd-accent);
   --scripts-surface: var(--el-bg-color);
   --scripts-surface-muted: color-mix(in srgb, var(--el-fill-color) 70%, transparent);
   --scripts-border-soft: var(--el-border-color-lighter);
@@ -394,11 +414,17 @@ async function handleCancelEdit() {
 
 /* ---- Mobile layout ---- */
 .scripts-page.mobile {
-  height: 100%;
-  min-height: 0;
+  // 移动端 .layout-main 自行滚动、父容器不再给固定高度，height: 100% 会退化为 auto，
+  // 导致空/短脚本编辑区塌陷，长文件树与长脚本把底部状态栏或「代码运行器」推出视口；
+  // 显式按视口高度建立纵向 flex 高度链（扣掉顶栏、页面留白及演示/安全横幅），保证内部独立滚动。
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 84px - var(--dd-demo-banner-height, 0px) - var(--dd-safe-banner-h, 0px));
+  min-height: 460px;
   overflow: hidden;
 
   .page-header {
+    flex-shrink: 0;
     flex-direction: column;
     gap: 10px;
     margin-bottom: 14px;
@@ -408,12 +434,12 @@ async function handleCancelEdit() {
     }
   }
 
-  /* 移动端：两卡纵向堆叠，各占满宽度 */
+  /* 移动端：两卡纵向堆叠，各占满剩余高度并在内部滚动 */
   .scripts-workspace {
     flex-direction: column;
-    flex: 1 1 auto;
+    flex: 1 1 0;
     width: 100%;
-    height: 100%;
+    height: 0;
     min-height: 0;
     gap: 12px;
 

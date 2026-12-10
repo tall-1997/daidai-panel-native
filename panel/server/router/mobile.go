@@ -60,7 +60,11 @@ func (platform immutableMobilePlatform) Capability(id string) CapabilityState {
 	return state
 }
 
-var registerMobileHandlers = registerFullHandlers
+// registerMobileHandlers 是移动端注册业务路由的入口。移动端（Android 本机 Kotlin 面板经 Go Core 跑）
+// 与桌面服务端共用同一份注册清单：路由集合必须逐条一致，否则 App 拿不到上游新接口，
+// 契约检查（contracts/backend-api-mobile.json）也会判为漂移。实现见 router.go 的 registerBusinessRoutes。
+// 保留这个变量是为了让测试可以替换注册实现。
+var registerMobileHandlers = registerBusinessRoutes
 
 func SetupMobileFull(engine *gin.Engine, security ManagementSecurity, platform MobilePlatform) {
 	if platform == nil {
@@ -73,55 +77,6 @@ func SetupMobileFull(engine *gin.Engine, security ManagementSecurity, platform M
 	registerMobileHandlers(engine)
 	registerMetadataRoutes(engine)
 	security.Browser.Register(engine)
-}
-
-func registerFullHandlers(engine *gin.Engine) {
-	authHandler := handler.NewAuthHandler()
-	taskHandler := handler.NewTaskHandler()
-	logHandler := handler.NewLogHandler()
-	scriptHandler := handler.NewScriptHandler()
-	envHandler := handler.NewEnvHandler()
-	subHandler := handler.NewSubscriptionHandler()
-	notifyHandler := handler.NewNotificationHandler()
-	sshKeyHandler := handler.NewSSHKeyHandler()
-	userHandler := handler.NewUserHandler()
-	securityHandler := handler.NewSecurityHandler()
-	systemHandler := handler.NewSystemHandler()
-	openAPIHandler := handler.NewOpenAPIHandler()
-	depsHandler := handler.NewDepsHandler()
-	configHandler := handler.NewConfigHandler()
-	platformTokenHandler := handler.NewPlatformTokenHandler()
-	sponsorHandler := handler.NewSponsorHandler()
-	androidRuntimeHandler := handler.NewAndroidRuntimeHandler()
-	terminalHandler := handler.NewTerminalHandler()
-	consoleHandler := handler.NewConsoleHandler()
-	mcpHandler := handler.NewMCPHandler(engine)
-	wecomCallbackHandler := handler.NewWecomCallbackHandler(engine)
-
-	for _, prefix := range []string{"/api/v1", "/api"} {
-		group := engine.Group(prefix)
-		authHandler.RegisterRoutes(group)
-		taskHandler.RegisterRoutes(group)
-		logHandler.RegisterRoutes(group)
-		scriptHandler.RegisterRoutes(group)
-		envHandler.RegisterRoutes(group)
-		subHandler.RegisterRoutes(group)
-		notifyHandler.RegisterRoutes(group)
-		sshKeyHandler.RegisterRoutes(group)
-		userHandler.RegisterRoutes(group)
-		securityHandler.RegisterRoutes(group)
-		systemHandler.RegisterRoutes(group)
-		openAPIHandler.RegisterRoutes(group)
-		depsHandler.RegisterRoutes(group)
-		configHandler.RegisterRoutes(group)
-		platformTokenHandler.RegisterRoutes(group)
-		sponsorHandler.RegisterRoutes(group)
-		androidRuntimeHandler.RegisterRoutes(group)
-		terminalHandler.RegisterRoutes(group)
-		consoleHandler.RegisterRoutes(group)
-		mcpHandler.RegisterRoutes(group)
-		wecomCallbackHandler.RegisterRoutes(group)
-	}
 }
 
 func CloseMobileTerminalSessions() { handler.CloseTerminalSessions() }

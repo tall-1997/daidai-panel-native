@@ -9,6 +9,7 @@ import { toast } from '@/utils/toast'
 import { scrollListToTop } from '@/utils/scrollToTop'
 import DdBadge from '@/components/ui/DdBadge.vue'
 import { formatDateTime } from '@/utils/datetime'
+import { isValidNewPassword, NEW_PASSWORD_PLACEHOLDER, NEW_PASSWORD_RULE_MESSAGE } from '@/utils/password'
 
 const authStore = useAuthStore()
 const { isMobile, dialogFullscreen } = useResponsive()
@@ -111,9 +112,9 @@ function openCreate() {
   showCreateDialog.value = true
 }
 
+// 新建用户、重置密码都是设置新密码，与后端同一规则
 function validatePassword(pwd: string): string | null {
-  if (pwd.length < 6) return '密码至少 6 位'
-  if (pwd.length > 128) return '密码不能超过 128 位'
+  if (!isValidNewPassword(pwd)) return NEW_PASSWORD_RULE_MESSAGE
   return null
 }
 
@@ -242,7 +243,7 @@ async function handleResetPassword() {
 function getRoleTag(role: string) {
   switch (role) {
     case 'admin': return 'danger'
-    case 'operator': return ''
+    case 'operator': return 'primary'
     case 'viewer': return 'info'
     default: return 'info'
   }
@@ -260,7 +261,7 @@ function getRoleName(role: string) {
 
 <template>
   <div ref="pageRootRef" class="users-page dd-fixed-page dd-page-hide-heading">
-    <div class="page-header">
+    <div class="page-header dd-rise" style="--dd-i: 0">
       <div>
         <h2 class="page-title-with-icon"><el-icon><User /></el-icon><span>用户管理</span></h2>
         <p class="page-subtitle">管理系统内所有用户的权限和角色，控制用户对系统各功能的访问权限</p>
@@ -272,7 +273,7 @@ function getRoleName(role: string) {
       </div>
     </div>
 
-    <div class="toolbar">
+    <div class="toolbar dd-rise" style="--dd-i: 1">
       <div class="toolbar__left">
         <!-- 角色分段控件带计数：不用切过去也知道每个角色下有几个人。
              计数是「统计型」而非「提醒型」，所以开 show-zero ——「观察者 0」是有信息量的
@@ -307,7 +308,7 @@ function getRoleName(role: string) {
       </div>
     </div>
 
-    <div v-if="isMobile" class="dd-mobile-list">
+    <div v-if="isMobile" v-loading="loading" class="dd-mobile-list dd-rise" style="--dd-i: 2">
       <div v-for="row in pagedUsers" :key="row.id" class="dd-mobile-card">
         <div class="dd-mobile-card__header">
           <div class="dd-mobile-card__title-wrap">
@@ -356,7 +357,7 @@ function getRoleName(role: string) {
       <el-empty v-if="!loading && pagedUsers.length === 0" description="暂无用户" />
     </div>
 
-    <div v-else class="table-card">
+    <div v-else class="table-card dd-spot dd-rise" style="--dd-i: 2">
       <el-table :data="pagedUsers" v-loading="loading" style="width: 100%" :header-cell-style="{ background: 'var(--el-fill-color-light)', color: 'var(--el-text-color-regular)', fontWeight: 600, fontSize: '13px' }">
         <el-table-column prop="id" label="ID" width="60" />
         <el-table-column prop="username" label="用户名" min-width="150">
@@ -419,7 +420,7 @@ function getRoleName(role: string) {
       </el-table>
     </div>
 
-    <div class="pagination-bar">
+    <div class="pagination-bar dd-rise" style="--dd-i: 3">
       <span class="pagination-total">共 {{ total }} 条数据</span>
       <el-pagination
         v-model:current-page="page"
@@ -438,7 +439,7 @@ function getRoleName(role: string) {
           <el-input v-model="createForm.username" placeholder="3-32 位字母/数字/下划线" />
         </el-form-item>
         <el-form-item label="密码">
-          <el-input v-model="createForm.password" type="password" show-password placeholder="6-128 位密码" />
+          <el-input v-model="createForm.password" type="password" show-password :placeholder="NEW_PASSWORD_PLACEHOLDER" />
         </el-form-item>
         <el-form-item label="角色">
           <el-radio-group v-model="createForm.role">
@@ -460,9 +461,11 @@ function getRoleName(role: string) {
           <el-input :model-value="resetPwdForm.username" disabled />
         </el-form-item>
         <el-form-item label="新密码">
-          <el-input v-model="resetPwdForm.password" type="password" show-password placeholder="6-128 位密码" />
+          <el-input v-model="resetPwdForm.password" type="password" show-password :placeholder="NEW_PASSWORD_PLACEHOLDER" />
         </el-form-item>
       </el-form>
+      <!-- 重置密码会撤销该用户所有登录并清掉他的通行密钥（后端行为），提前告诉管理员 -->
+      <div class="reset-pwd-hint">重置后该用户需要重新登录，该用户的通行密钥会一并清除。</div>
       <template #footer>
         <el-button @click="showResetPwdDialog = false">取消</el-button>
         <el-button type="primary" @click="handleResetPassword">确定</el-button>
@@ -473,6 +476,13 @@ function getRoleName(role: string) {
 
 <style scoped lang="scss">
 .users-page { padding: 0; }
+
+.reset-pwd-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
 
 .page-header {
   display: flex;
@@ -496,45 +506,78 @@ function getRoleName(role: string) {
   &__search { width: 260px; }
 }
 
-// 角色分段控件：与定时任务页/订阅管理页一致的分段容器；选中态靠底色+品牌色文字区分，不再用阴影浮起
+// 角色分段控件：接入排版级 --dd-seg-* 令牌（素白自动切胶囊底槽+白色滑块）
 .status-tabs {
-  // 分段控件的灰底槽属控件类表面 → control 档（与槽内的项同档，两者一致才不会露出内外错位的角）
-  display: inline-flex; background: var(--el-fill-color-light); border-radius: var(--dd-radius-control); padding: 3px; gap: 2px;
+  display: inline-flex;
+  background: var(--dd-seg-bg);
+  border-radius: var(--dd-seg-radius);
+  padding: 3px;
+  gap: 2px;
 }
 
 .status-tab {
   // inline-flex + gap：标签文字与计数角标并排，间距交给 gap，不用 margin 拼。
   // 角标高 18px，与 13px 文字的行盒高度基本齐平，加上去不会把分段控件顶高。
-  display: inline-flex; align-items: center; gap: 6px;
-  // 分段项属控件类表面 → control 档
-  padding: 6px 14px; border-radius: var(--dd-radius-control); border: none; background: transparent;
-  color: var(--el-text-color-secondary); font-size: 13px; font-weight: 500; cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: var(--dd-seg-radius);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dd-seg-fg);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
   transition:
     color var(--dd-motion-fast) var(--dd-ease-standard),
-    background-color var(--dd-motion-fast) var(--dd-ease-standard);
+    background-color var(--dd-motion-fast) var(--dd-ease-standard),
+    border-color var(--dd-motion-fast) var(--dd-ease-standard);
   white-space: nowrap;
   &:hover { color: var(--el-text-color-primary); }
-  &.active { background: var(--el-bg-color); color: var(--el-color-primary); font-weight: 600; }
+  &.active {
+    background: var(--dd-seg-thumb-bg);
+    box-shadow: var(--dd-seg-thumb-shadow);
+    border-color: var(--el-border-color-lighter);
+    color: var(--dd-seg-active-fg);
+    font-weight: 600;
+  }
 }
 
-// 表格卡：1px 边框划分层次，不再用阴影浮起（dd-fixed-page 下的 flex + 内部滚动由全局规则接管）
+// 表格卡：描边宽走主题令牌，不再用阴影浮起（dd-fixed-page 下的 flex + 内部滚动由全局规则接管）
 // 表格容器属容器类表面 → surface 档；overflow:hidden 让内部贴边的表头/行自动被圆角裁角
 .table-card {
-  background: var(--el-bg-color); border-radius: var(--dd-radius-surface);
-  border: 1px solid var(--el-border-color-lighter); overflow: hidden;
+  background: var(--el-bg-color);
+  border-radius: var(--dd-radius-surface);
+  border: var(--dd-border-width, 1px) solid var(--dd-border, var(--el-border-color-lighter));
+  overflow: hidden;
 }
 
-.user-name-cell { display: flex; align-items: center; gap: 12px; }
+.user-name-cell { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .user-avatar {
   // 用户头像：形状承载语义（圆形=头像/身份标识），两种圆角模式下都固定正圆，不吃 --dd-radius-* 令牌
   width: 36px; height: 36px; border-radius: 50%;
-  // 底色保持品牌纯色（原为渐变，扁平化时已去掉，此处不恢复）
-  background: var(--el-color-primary);
-  color: #fff; display: flex; align-items: center; justify-content: center;
+  // 底色保持品牌纯色（原为渐变，扁平化时已去掉，此处不恢复）；读主按钮令牌，素白主题下随之变成黑底白字 / 白底黑字
+  background: var(--dd-btn-primary-bg);
+  color: var(--dd-btn-primary-fg); display: flex; align-items: center; justify-content: center;
   font-weight: 600; font-size: 14px; flex-shrink: 0;
 }
-.user-name-info { display: flex; align-items: center; gap: 8px; }
-.user-name-text { font-weight: 500; color: var(--el-text-color-primary); }
+.user-name-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+.user-name-text {
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 // 角色标签的占位槽：out-in 过渡中间有一帧「旧的已移除、新的还没进来」，
 // 没有这个最小高度的话，移动端卡片里那一行会瞬间塌一次高度。
@@ -542,6 +585,7 @@ function getRoleName(role: string) {
 .role-tag-slot {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   min-height: 24px;
 }
 
@@ -574,14 +618,6 @@ function getRoleName(role: string) {
 }
 .pagination-total { font-size: 13px; color: var(--el-text-color-secondary); }
 
-:deep(.el-table) {
-  // 边框统一走令牌，明暗自动适配（原写死浅灰会在暗色串色）
-  --el-table-border-color: var(--el-border-color-lighter);
-  .el-table__header-wrapper th { border-bottom: 1px solid var(--el-border-color-light); }
-  .el-table__row td { border-bottom: 1px solid var(--el-border-color-lighter); }
-  .el-table__cell { padding: 12px 0; }
-}
-
 @media (max-width: 768px) {
   .page-header { flex-direction: column; gap: 10px; margin-bottom: 14px; h2 { font-size: 18px; } }
   .toolbar { flex-direction: column; align-items: stretch; gap: 10px;
@@ -590,31 +626,5 @@ function getRoleName(role: string) {
     &__search { width: 100% !important; }
   }
   .status-tabs { width: 100%; overflow-x: auto; }
-}
-
-// ===== 入场动画 =====
-// 与定时任务页/订阅管理页统一：只对卡片级容器（工具条 / 表格卡 / 移动列表）做克制的淡入上移 + 轻微错落；
-// 不给表格每一行或每张移动卡做 stagger。时长走令牌，prefers-reduced-motion 时令牌自动降为 1ms 即等效关闭。
-@keyframes dd-users-rise-in {
-  from {
-    opacity: 0;
-    transform: translateY(12px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.toolbar,
-.table-card,
-.dd-mobile-list {
-  animation: dd-users-rise-in var(--dd-motion-page) var(--dd-ease-decelerate) both;
-}
-
-// 轻微错落：工具条先入，表格卡/移动列表略晚
-.table-card,
-.dd-mobile-list {
-  animation-delay: 60ms;
 }
 </style>

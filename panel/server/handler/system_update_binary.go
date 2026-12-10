@@ -4,6 +4,9 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"daidai-panel/config"
@@ -23,6 +27,23 @@ import (
 const (
 	binaryUpdateProtectedConfig = "config.yaml"
 )
+
+// binaryUpdateDownloadStallTimeout：下载更新包连续这么久没收到新数据就中止。做成变量是为了测试里改短。
+var binaryUpdateDownloadStallTimeout = 60 * time.Second
+
+// stallResetReader 每读到数据就回调一次 onData，用来重置下载停滞计时。
+type stallResetReader struct {
+	reader io.Reader
+	onData func()
+}
+
+func (r stallResetReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.onData()
+	}
+	return n, err
+}
 
 func buildBinaryPanelUpdatePlan(release *panelReleaseInfo) (*panelUpdatePlan, error) {
 	if isMagiskPanelRuntime() {
@@ -64,6 +85,7 @@ func buildBinaryPanelUpdatePlan(release *panelReleaseInfo) (*panelUpdatePlan, er
 		ReleaseVersion: strings.TrimSpace(release.version()),
 		AssetName:      asset.Name,
 		AssetURL:       asset.BrowserDownloadURL,
+		AssetDigest:    asset.Digest,
 		InstallDir:     installDir,
 		BinaryName:     binaryName,
 		ExecutablePath: executablePath,
@@ -122,13 +144,44 @@ func executeBinaryPanelUpdateWithOptions(plan *panelUpdatePlan, options panelUpd
 
 	archivePath := filepath.Join(workDir, sanitizeUpdateFileName(plan.AssetName))
 	panelUpdater.setRunning("downloading", fmt.Sprintf("正在下载二进制更新包 %s", plan.AssetName))
-	if err := downloadBinaryUpdateAsset(resolveBinaryUpdateDownloadURL(plan.AssetURL), archivePath); err != nil {
+	if err := downloadBinaryUpdateAsset(resolveBinaryUpdateDownloadURL(plan.AssetURL), archivePath, plan.AssetDigest); err != nil {
 		failPanelBinaryUpdate(options, err)
 		return
 	}
 
+	applyBinaryPanelUpdateArchive(plan, workDir, archivePath, "更新包已下载完成，正在安全解压并校验内容", options)
+}
+
+// executeUploadedBinaryPanelUpdate 是「上传更新包」（#189）的入口：更新包已由接口收下并核对过 SHA-256，
+// 这里跳过下载，把包挪进本次的工作目录后从解压开始，后面与在线更新走同一套流程。
+// uploadedPath 由本函数负责收尾：任何一步失败都删掉，成功时它已被挪进工作目录。
+func executeUploadedBinaryPanelUpdate(plan *panelUpdatePlan, uploadedPath string) {
+	options := panelUpdateExecutionOptions{}
+	panelUpdater.setRunning("preparing", "正在准备二进制后台更新目录")
+
+	workDir, err := createBinaryUpdateWorkDir(plan)
+	if err != nil {
+		_ = os.Remove(uploadedPath)
+		failPanelBinaryUpdate(options, err)
+		return
+	}
+
+	// 上传的临时文件与工作目录都在数据目录下，同一个文件系统，直接改名即可，不用再拷一遍。
+	archivePath := filepath.Join(workDir, sanitizeUpdateFileName(plan.AssetName))
+	if err := os.Rename(uploadedPath, archivePath); err != nil {
+		_ = os.Remove(uploadedPath)
+		failPanelBinaryUpdate(options, fmt.Errorf("移动上传的更新包失败: %w", err))
+		return
+	}
+
+	applyBinaryPanelUpdateArchive(plan, workDir, archivePath, "已收到上传的更新包，正在安全解压并校验内容", options)
+}
+
+// applyBinaryPanelUpdateArchive 从「更新包已在工作目录里」开始：解压校验 → 写替换脚本 → 启动脚本 → 退出本进程。
+// 在线更新（下载完）和上传更新包共用这一段。
+func applyBinaryPanelUpdateArchive(plan *panelUpdatePlan, workDir, archivePath, extractingMessage string, options panelUpdateExecutionOptions) {
 	extractDir := filepath.Join(workDir, "extract")
-	panelUpdater.setRunning("extracting", "更新包已下载完成，正在安全解压并校验内容")
+	panelUpdater.setRunning("extracting", extractingMessage)
 	if err := extractBinaryUpdateArchive(archivePath, extractDir); err != nil {
 		failPanelBinaryUpdate(options, err)
 		return
@@ -202,14 +255,55 @@ func resolveBinaryUpdateBaseDir() string {
 	return filepath.Join(os.TempDir(), "daidai-panel")
 }
 
-func downloadBinaryUpdateAsset(assetURL, archivePath string) error {
+// parseReleaseAssetSHA256 从 GitHub 附件的 digest（"sha256:<hex>"）里取出十六进制校验值。
+// 拿不到合法的 SHA-256 就不更新：更新包会直接替换面板程序，宁可让用户手动升级也不能装一个没核对过的包。
+func parseReleaseAssetSHA256(digest string) (string, error) {
+	digest = strings.ToLower(strings.TrimSpace(digest))
+	if digest == "" {
+		return "", fmt.Errorf("GitHub Release 没有提供更新包的 SHA-256 校验值，无法确认下载内容完整可信，已中止更新；请稍后重试或手动下载升级")
+	}
+	hexValue, ok := strings.CutPrefix(digest, "sha256:")
+	if !ok {
+		return "", fmt.Errorf("更新包校验值格式不受支持（%s），已中止更新；请手动下载升级", digest)
+	}
+	if len(hexValue) != sha256.Size*2 {
+		return "", fmt.Errorf("更新包 SHA-256 校验值格式无效，已中止更新；请手动下载升级")
+	}
+	if _, err := hex.DecodeString(hexValue); err != nil {
+		return "", fmt.Errorf("更新包 SHA-256 校验值格式无效，已中止更新；请手动下载升级")
+	}
+	return hexValue, nil
+}
+
+// downloadBinaryUpdateAsset 下载更新包并核对 SHA-256（expectedDigest 来自 GitHub Release 附件的 digest）。
+// 校验值缺失或不一致时删掉已下载的文件并返回错误，调用方据此中止更新。
+func downloadBinaryUpdateAsset(assetURL, archivePath, expectedDigest string) (err error) {
 	assetURL = strings.TrimSpace(assetURL)
 	if assetURL == "" {
 		return fmt.Errorf("更新包下载地址为空")
 	}
+	// 先确认有校验值再下载，省得白下几十 MB。
+	expectedSHA256, err := parseReleaseAssetSHA256(expectedDigest)
+	if err != nil {
+		return err
+	}
+
+	// 20 分钟总超时之外再加停滞检测：「慢而不断」的下载会一直占着更新锁，期间上传更新包会被 409 挡回（#189）。
+	// 连续 binaryUpdateDownloadStallTimeout 没收到新数据就取消请求；每读到数据就重置计时（从发请求起算，连接卡住也算）。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(binaryUpdateDownloadStallTimeout, func() {
+		stalled.Store(true)
+		cancel()
+	})
+	defer stallTimer.Stop()
+	stallErr := func() error {
+		return fmt.Errorf("下载更新包超过 %d 秒没有收到数据，已中止；可在设置里配置「二进制更新加速源」后重试，或在「发现新版本」处改用「上传更新包」", int(binaryUpdateDownloadStallTimeout/time.Second))
+	}
 
 	client := service.NewHTTPClient(20 * time.Minute)
-	req, err := http.NewRequest(http.MethodGet, assetURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
 		return fmt.Errorf("构建更新包下载请求失败: %w", err)
 	}
@@ -217,6 +311,9 @@ func downloadBinaryUpdateAsset(assetURL, archivePath string) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if stalled.Load() {
+			return stallErr()
+		}
 		return fmt.Errorf("下载二进制更新包失败: %w", err)
 	}
 	defer resp.Body.Close()
@@ -229,10 +326,35 @@ func downloadBinaryUpdateAsset(assetURL, archivePath string) error {
 	if err != nil {
 		return fmt.Errorf("创建更新包文件失败: %w", err)
 	}
-	defer file.Close()
+	// 任何一步失败都不留下半截或未通过校验的更新包，避免后续流程误用。
+	defer func() {
+		if err != nil {
+			_ = os.Remove(archivePath)
+		}
+	}()
 
-	if _, err := io.Copy(file, resp.Body); err != nil {
-		return fmt.Errorf("保存二进制更新包失败: %w", err)
+	hasher := sha256.New()
+	// 每读到一段数据就把停滞计时重置；已经触发过（stalled）就不再续，交给下面按停滞报错。
+	body := stallResetReader{reader: resp.Body, onData: func() {
+		if !stalled.Load() {
+			stallTimer.Reset(binaryUpdateDownloadStallTimeout)
+		}
+	}}
+	_, copyErr := io.Copy(io.MultiWriter(file, hasher), body)
+	closeErr := file.Close()
+	if copyErr != nil {
+		if stalled.Load() {
+			return stallErr()
+		}
+		return fmt.Errorf("保存二进制更新包失败: %w", copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("保存二进制更新包失败: %w", closeErr)
+	}
+
+	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+	if actualSHA256 != expectedSHA256 {
+		return fmt.Errorf("更新包 SHA-256 校验失败（期望 %s，实际 %s），下载内容可能被篡改或加速代理返回了错误文件，已中止更新", expectedSHA256, actualSHA256)
 	}
 	return nil
 }
