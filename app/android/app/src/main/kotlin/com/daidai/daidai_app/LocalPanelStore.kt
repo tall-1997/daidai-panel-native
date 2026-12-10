@@ -103,6 +103,25 @@ class LocalPanelStore(
         /** 敏感环境变量在响应里的遮蔽串，与 Go 面板 service.RedactedEnvSecretValue 保持一致。 */
         const val REDACTED_ENV_SECRET = "********"
 
+        // ---- MCP 配置键：与 Go 侧 model/system_config_registry.go 同名 ----
+        const val MCP_ENABLED_KEY = "mcp_enabled"
+        const val MCP_ALLOW_MUTATIONS_KEY = "mcp_allow_mutations"
+        const val MCP_ALLOW_EXEC_KEY = "mcp_allow_exec"
+
+        /** MCP 端点直接回 JSON 错误（不包 `data`），与 NanoHTTPD 的普通响应同形态。 */
+        internal fun mcpJsonError(status: NanoHTTPD.Response.Status, message: String): NanoHTTPD.Response =
+            NanoHTTPD.newFixedLengthResponse(
+                status, "application/json",
+                JSONObject().put("error", message).toString(),
+            )
+
+        /** MCP 读取请求体：NanoHTTPD 的 session.parseBody 会把内容放进 postData。 */
+        internal fun readSessionBody(session: NanoHTTPD.IHTTPSession): String {
+            val files = HashMap<String, String>()
+            runCatching { session.parseBody(files) }
+            return files["postData"] ?: ""
+        }
+
         /**
          * 环境变量在 API 响应里该显示什么值。
          *
@@ -1508,6 +1527,19 @@ class LocalPanelStore(
                 else -> error(NanoHTTPD.Response.Status.NOT_FOUND,"管理接口不存在")
             }
         }
+    }
+
+    /** 给指定应用签发一枚访问令牌（MCP 用 Basic 凭据换内部回放令牌时复用同一逻辑）。 */
+    private fun issueOpenApiTokenForApp(appId: Long): String {
+        val accessToken = randomToken()
+        val now = Instant.now()
+        writableDatabase.insert("open_api_tokens", null, ContentValues().apply {
+            put("app_id", appId)
+            put("access_token", accessToken)
+            put("expires_at", now.plusSeconds(OPEN_API_TOKEN_TTL_SECONDS).toString())
+            put("created_at", now.toString())
+        })
+        return accessToken
     }
 
     fun serveOpenApiToken(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
@@ -7130,10 +7162,139 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         return ok(JSONObject().put("data", notificationRows()))
     }
 
+    // ===== 内置 MCP 服务（与 Go 侧 handler/mcp.go + mcptools 对齐）=====
+
+    /** MCP 总开关：未开启时所有 MCP 请求一律 403，文案与服务端逐字一致。 */
+    internal fun mcpEnabled(): Boolean = configBool(MCP_ENABLED_KEY, false)
+
+    /** 写入档开关（运行/停止任务、改环境变量、管理脚本、拉订阅等）。 */
+    internal fun mcpAllowMutations(): Boolean = configBool(MCP_ALLOW_MUTATIONS_KEY, false)
+
+    /** 执行代码档开关；必须与写入档同时为真才生效（单独打开没有意义）。 */
+    internal fun mcpAllowExec(): Boolean = configBool(MCP_ALLOW_EXEC_KEY, false)
+
+    /** initialize 响应里的 serverInfo.version。 */
+    internal fun mcpServerVersion(): String = installedVersionName()
+
+    /**
+     * 用开放 API 应用的 app_key:app_secret 换一枚内部回放用的应用令牌。
+     *
+     * 与 Go 侧 `authenticateMCPBasic` 同口径：应用必须存在、启用、且 scopes 显式含 `mcp`。
+     * 失败返回 null（调用方回 401/403），成功返回令牌串。
+     */
+    internal fun mcpIssueAppTokenByCredentials(appKey: String, appSecret: String): String? {
+        val row = readableDatabase.query(
+            "open_api_apps", arrayOf("id", "secret", "enabled", "scopes"), "app_key = ?", arrayOf(appKey), null, null, null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else Triple(cursor.long("id"), cursor.string("secret"), cursor.int("enabled") == 1) to cursor.string("scopes")
+        } ?: return null
+        if (!secretsEqual(row.first.second, appSecret)) return null
+        if (!row.first.third) return null
+        if (!McpProtocol.scopesAllowMcp(row.second)) return null
+        return issueOpenApiTokenForApp(row.first.first)
+    }
+
+    /**
+     * 已有应用令牌是否可用于 MCP。
+     *
+     * 与管理端同一套判定：令牌必须属于「已启用、且 scopes 显式含 mcp」的应用。
+     * 管理员去掉 mcp 勾选后旧令牌立即失效——这里按数据库里应用的当前 scopes 判定，不看令牌签发时的快照。
+     */
+    internal fun mcpAppTokenAllowed(token: String): Boolean {
+        val row = readableDatabase.rawQuery(
+            "SELECT a.id, a.enabled, a.scopes, t.expires_at FROM open_api_tokens t " +
+                "JOIN open_api_apps a ON a.id = t.app_id WHERE t.access_token = ?",
+            arrayOf(token),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else Quad(cursor.long("id"), cursor.int("enabled") == 1, cursor.string("scopes"), cursor.string("expires_at"))
+        } ?: return false
+        if (!row.second) return false
+        if (!McpProtocol.scopesAllowMcp(row.third)) return false
+        val expires = runCatching { Instant.parse(row.fourth) }.getOrNull() ?: return false
+        return expires.isAfter(Instant.now())
+    }
+
+    /**
+     * 在进程内把一次调用回放到面板自己的接口上。
+     *
+     * 与 Go 侧 `handler/mcp_dispatch.go` 同地位：不绕过任何鉴权，走的就是 [serve] 这条路径，
+     * 所以开放 API 的 scope 校验、速率限制、调用审计全部照旧生效。
+     *
+     * 返回 `HTTP 状态码 to 响应体`。
+     */
+    internal fun mcpReplay(
+        method: String,
+        apiPath: String,
+        authorization: String,
+        body: String?,
+        contentType: String,
+    ): Pair<Int, String> {
+        val headers = HashMap<String, String>()
+        headers["authorization"] = authorization
+        headers["host"] = "127.0.0.1"
+        headers["origin"] = endpointProvider().trimEnd('/')
+        if (contentType.isNotEmpty()) headers["content-type"] = contentType
+        val session = ReplaySession(method.uppercase(), "/api/v1" + apiPath, headers, body ?: "")
+        val response = try {
+            serve(session)
+        } catch (error: Exception) {
+            return 500 to JSONObject().put("error", error.message ?: error.javaClass.simpleName).toString()
+        }
+        val text = readResponseText(response)
+        return statusCodeOf(response) to text
+    }
+
+    private class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    /** 只读 MCP 回放用的最小 IHTTPSession 实现：带方法、URI、头与已读好的请求体。 */
+    private class ReplaySession(
+        private val httpMethod: String,
+        private val requestUri: String,
+        private val requestHeaders: MutableMap<String, String>,
+        private val rawBody: String,
+    ) : NanoHTTPD.IHTTPSession {
+        private val emptyParms: MutableMap<String, String> = HashMap()
+        override fun execute() = Unit
+        override fun getCookies(): fi.iki.elonen.NanoHTTPD.CookieHandler? = null
+        override fun getHeaders(): MutableMap<String, String> = requestHeaders
+        override fun getInputStream(): java.io.InputStream = rawBody.byteInputStream(Charsets.UTF_8)
+        override fun getMethod(): NanoHTTPD.Method = runCatching { NanoHTTPD.Method.valueOf(httpMethod) }
+            .getOrDefault(NanoHTTPD.Method.GET)
+        override fun getParms(): MutableMap<String, String> = emptyParms
+        override fun getParameters(): MutableMap<String, MutableList<String>> {
+            // 回放的路径已经带好了 query 串，需要参数的 handler 会自己解析 uri；
+            // 这里返回空表即可（MCP 工具走的接口都不读 parameters）。
+            return HashMap()
+        }
+        override fun getQueryParameterString(): String = requestUri.substringAfter('?', "")
+        override fun getUri(): String = requestUri
+        override fun parseBody(files: MutableMap<String, String>) {
+            files["postData"] = rawBody
+        }
+        override fun getRemoteIpAddress(): String = "127.0.0.1"
+        override fun getRemoteHostName(): String = "127.0.0.1"
+    }
+
+    /** 把 NanoHTTPD 响应体读成字符串（MCP 回放要把它们再解析一遍）。 */
+    private fun readResponseText(response: NanoHTTPD.Response): String = runCatching {
+        val stream = response.data ?: return ""
+        stream.use { it.readBytes().toString(Charsets.UTF_8) }
+    }.getOrDefault("")
+
+    /** 取 NanoHTTPD 响应的 HTTP 状态码（getStatus 返回的是 IStatus 接口）。 */
+    private fun statusCodeOf(response: NanoHTTPD.Response): Int = runCatching {
+        response.status.requestStatus
+    }.getOrDefault(200)
+
     fun serveMcp(): NanoHTTPD.Response {
-        // MCP 协议需要完整的 Go 运行时;本机实现按 Go 默认(未开启)口径回应,
-        // 与服务端 GET /mcp 在 mcp_enabled=false 时的行为逐字一致。
-        return error(NanoHTTPD.Response.Status.FORBIDDEN, "MCP 服务未开启，请管理员在「系统设置 → MCP 服务」中启用")
+        // 真实实现见 McpEndpoint（JSON-RPC + 三档工具 + 开放 API 鉴权）。
+        // 这里保留兜底：McpEndpoint 未被挂上时明确报错，而不是假装「未开启」骗用户去设置里找。
+        return error(
+            NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE,
+            "MCP 端点未初始化",
+        )
     }
 
     private fun normalizeGroups(json: JSONObject): JSONArray {

@@ -28,6 +28,11 @@ class LocalPanelHttpServer(
     )
     private val cronScheduler = AndroidFallbackCronScheduler(store)
     private val browserAccess = LocalBrowserAccess(context, endpoint = { endpoint })
+
+    /** 内置 MCP 服务端点（JSON-RPC + 三档工具 + 开放 API 鉴权）。 */
+    private val mcpEndpoint = McpEndpoint(store, context).apply {
+        bindLocalToken { localToken }
+    }
     @Volatile
     private var goCoreFallbackReason = goCoreFallbackReason
     @Volatile
@@ -261,7 +266,7 @@ class LocalPanelHttpServer(
             if (api.startsWith("/api/system/panel-log")) return store.panelLog(session)
             if (api.startsWith("/api/system/badges")) return store.serveSystemBadges()
             if (api == "/api/notification-channels") return store.serveNotificationChannelsList()
-            if (api == "/api/mcp") return store.serveMcp()
+            if (api == "/api/mcp") return mcpEndpoint.handle(session) ?: store.serveMcp()
             if (LocalPanelStore.isRecoveryRequest(session.method, uri)) return store.serveBackup(session)
             if (api.startsWith("/api/system/panel-settings")) return store.servePanelSettings(session)
             if (api == "/api/system/config-script") return store.serveConfigScript(session)
