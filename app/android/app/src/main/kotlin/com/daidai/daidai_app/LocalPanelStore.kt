@@ -242,13 +242,13 @@ class LocalPanelStore(
          */
         internal fun githubTarballUrl(remoteUrl: String, branch: String): String? {
             val trimmed = remoteUrl.trim()
-            val repo = when {
+            val rawRepo = when {
                 trimmed.startsWith("https://github.com/") -> trimmed.removePrefix("https://github.com/")
                 trimmed.startsWith("http://github.com/") -> trimmed.removePrefix("http://github.com/")
                 trimmed.startsWith("git@github.com:") -> trimmed.removePrefix("git@github.com:")
                 else -> return null
             }.removeSuffix("/")
-            if (repo.endsWith(".git")) repo = repo.dropLast(4)
+            val repo = if (rawRepo.endsWith(".git")) rawRepo.dropLast(4) else rawRepo
             // 必须是 owner/repo 两段，且不含额外路径（否则是子目录地址，tarball 语义不同）。
             val segments = repo.split('/').filter(String::isNotEmpty)
             if (segments.size != 2) return null
