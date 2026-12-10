@@ -2254,10 +2254,21 @@ rejectIfUserCannotMutate(session)?.let { return it }
         return try { body(session).apply { if (!has("key")) put("key", key) } } catch (_: Exception) { JSONObject().apply { put("key", key) } }
     }
 
+    /**
+     * 配置值不合法时的提示文案。
+     *
+     * 原来所有配置项都回「必须是合法的 HTTP(S) 地址」，时区填错时用户会以为要去填网址。
+     */
+    private fun configValidationMessage(key: String): String = when {
+        key == PANEL_TIMEZONE_KEY -> "timezone 必须是合法的时区名（如 Asia/Shanghai、UTC），留空表示跟随设备系统时区"
+        key in mirrorConfigKeys -> "$key 必须是合法的 HTTP(S) 地址"
+        else -> "$key 取值无效"
+    }
+
     private fun setConfig(json: JSONObject): NanoHTTPD.Response {
         val configKey = json.optString("key").ifBlank { json.optString("_key") }
         val value = normalizedConfigValue(configKey, json.optString("value"))
-            ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, "$configKey 必须是合法的 HTTP(S) 地址")
+            ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, configValidationMessage(configKey))
         synchronized(AndroidLinuxRuntime.mirrorConfigLock) {
             upsertConfig(configKey, value)
             if (configKey in mirrorConfigKeys) AndroidLinuxRuntime.ensureRootfsReady(appContext)
@@ -2269,7 +2280,7 @@ rejectIfUserCannotMutate(session)?.let { return it }
         val values = linkedMapOf<String, String>()
         for (key in configs.keys()) {
             values[key] = normalizedConfigValue(key, configs.optString(key))
-                ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, "$key 必须是合法的 HTTP(S) 地址")
+                ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, configValidationMessage(key))
         }
         synchronized(AndroidLinuxRuntime.mirrorConfigLock) {
             values.forEach { (key, value) -> upsertConfig(key, value) }
@@ -2294,7 +2305,7 @@ rejectIfUserCannotMutate(session)?.let { return it }
     private fun upsertConfig(key: String, value: String, persistPreference: Boolean = true) {
         require(key.isNotBlank()) { "配置 key 不能为空" }
         val normalizedValue = normalizedConfigValue(key, value)
-            ?: throw IllegalArgumentException("$key 必须是合法的 HTTP(S) 地址")
+            ?: throw IllegalArgumentException(configValidationMessage(key))
         val values = ContentValues().apply {
             put("key", key)
             put("value", normalizedValue)
