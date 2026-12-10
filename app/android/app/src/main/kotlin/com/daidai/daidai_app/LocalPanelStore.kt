@@ -97,6 +97,8 @@ class LocalPanelStore(
 
     companion object {
         const val SCHEMA_VERSION = 20
+        /** 面板时区配置键，与 AndroidLinuxRuntime.PANEL_TIMEZONE_KEY 同值。 */
+        const val PANEL_TIMEZONE_KEY = AndroidLinuxRuntime.PANEL_TIMEZONE_KEY
         private const val RAW_LOG_TICKET_TTL_SECONDS = 120
         internal val LOCAL_USERS_CREATE_SQL = """CREATE TABLE local_users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,11 +257,21 @@ class LocalPanelStore(
             return if (fromLoopback && forwarded.isNotEmpty()) forwarded else remoteHost
         }
 
-        internal fun canCloneIntoDirectory(exists: Boolean, isDirectory: Boolean, isGitRepo: Boolean, hasEntries: Boolean): Boolean {
-            if (isGitRepo) return true
-            if (!exists) return true
-            if (!isDirectory) return false
-            return !hasEntries
+        internal fun canCloneIntoDirectory(exists: Boolean, isDirectory: Boolean, isGitRepo: Boolean, hasEntries: Boolean): Boolean =
+            if (isGitRepo) true
+            else if (!exists) true
+            else if (!isDirectory) false
+            else !hasEntries
+
+        /**
+         * clone 失败后清理半成品目录。
+         *
+         * 只在「这次拉取之前该目录还不是 Git 仓库」时删除——原本已经是仓库的（增量 pull 失败）
+         * 不能动，里面是用户已有的订阅内容。
+         */
+        internal fun discardFailedCloneDirectory(target: File, wasGitRepository: Boolean): Boolean {
+            if (wasGitRepository) return false
+            return runCatching { target.deleteRecursively() }.getOrDefault(false)
         }
 
         internal fun sanitizeWorkspaceLeaf(raw: String, fallback: String): String {
@@ -2061,10 +2073,10 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val keyword = session.parms["keyword"]?.trim().orEmpty()
         val level = session.parms["level"]?.trim().orEmpty()
         val lines = mutableListOf(
-            "INFO Android local fallback panel is serving API requests",
+            "INFO Android local panel is serving API requests",
             "INFO Script workspace root: app sandbox scripts directory",
-            "INFO Runtime mode: android_local_fallback",
-            "WARN Embedded Go core may be unavailable; fallback endpoints are active"
+            "INFO Runtime mode: android_local",
+            "INFO Core: Local panel core (Kotlin) ${installedVersionName()}"
         )
         readableDatabase.rawQuery(
             "SELECT id, status, logs_json, updated_at FROM script_runs ORDER BY updated_at DESC LIMIT 50",
@@ -2185,6 +2197,16 @@ rejectIfUserCannotMutate(session)?.let { return it }
             val value = configPrefs.getString("auto_install_deps", "true") ?: "true"
             data.put("auto_install_deps", JSONObject().put("value", value).put("default_value", "true"))
         }
+        if (!data.has(PANEL_TIMEZONE_KEY)) {
+            // 未配置时 value 为空串，default_value 给出设备当前时区，便于设置页显示「跟随系统（Asia/Shanghai）」。
+            data.put(
+                PANEL_TIMEZONE_KEY,
+                JSONObject()
+                    .put("value", "")
+                    .put("default_value", AndroidLinuxRuntime.systemTimeZoneId())
+                    .put("follows_system", true),
+            )
+        }
         return ok(JSONObject().put("data", data))
     }
 
@@ -2250,6 +2272,11 @@ rejectIfUserCannotMutate(session)?.let { return it }
         if (persistPreference && key in mirrorConfigKeys) {
             check(configPrefs.edit().putString(key, normalizedValue).commit()) { "无法持久化镜像配置" }
         }
+        if (persistPreference && key == PANEL_TIMEZONE_KEY) {
+            // 时区要同步落到 SharedPreferences：脚本/任务/终端构造进程环境时读的是那里
+            // （AndroidLinuxRuntime.baseEnvironment），不走数据库查询。
+            check(configPrefs.edit().putString(key, normalizedValue).commit()) { "无法持久化面板时区" }
+        }
     }
 
     private fun normalizedConfigValue(key: String, value: String): String? =
@@ -2261,6 +2288,13 @@ rejectIfUserCannotMutate(session)?.let { return it }
                     AndroidLinuxRuntime.coerceLinuxMirror(AndroidLinuxRuntime.selectedDistribution(appContext), normalized, null)
                 }
                 else -> AndroidLinuxRuntime.normalizeMirrorUrl(value)
+            }
+        } else if (key == PANEL_TIMEZONE_KEY) {
+            // 面板时区：留空表示「跟随设备系统时区」，否则必须是能被 tzdata 识别的 IANA 名称。
+            // 与 Go 参考实现同一个语义（那里默认 Asia/Shanghai，本机版默认跟随系统，更适合个人手机）。
+            when {
+                value.isBlank() -> ""
+                else -> AndroidLinuxRuntime.normalizeTimezoneId(value)
             }
         } else value
 
@@ -2291,6 +2325,11 @@ rejectIfUserCannotMutate(session)?.let { return it }
         "false", "0", "no", "off" -> false
         else -> fallback
     }
+
+    /** 安装包的 versionName。取不到时回落到标识串，便于在面板上分辨环境。 */
+    private fun installedVersionName(): String = runCatching {
+        appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
+    }.getOrNull() ?: "android-local"
 
     fun serveBackup(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
 rejectIfUserBelowRole(session, "admin")?.let { return it }
@@ -2395,8 +2434,12 @@ rejectIfUserBelowRole(session, "admin")?.let { return it }
         }
         val data = JSONObject().apply {
             put("mode", "android_local")
-            put("version", "0.3.15")
-            put("core_status", "Kotlin fallback (Go Core requires Android <=15)")
+            // 版本号取安装包的 versionName：以前这里写死成 "0.3.15"，升级到 3.0.0 后仪表盘与
+            // 关于页仍显示旧版本，排查问题时会误判设备上跑的是哪一版。
+            put("version", installedVersionName())
+            // Kotlin 面板自 v1.0.16 起就是唯一的本地后端（Go Core 桥接与 mobilecore.aar 已删除），
+            // 原来那句 "Go Core requires Android <=15" 会让人以为本机降级了，按实际架构描述。
+            put("core_status", "Local panel core (Kotlin)")
             put("tasks", taskCount)
             put("envs", envCount)
             put("deps", depCount)
@@ -2757,20 +2800,35 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 guest,
                 target,
                 JSONArray().put("Pulling Git subscription $url"),
-                ScriptCompatibility.INSTALL_TIMEOUT_SECONDS,
+                ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS,
                 extraEnvironment = sshEnv,
                 subscriptionId = id,
             )
             val log = (0 until result.logs.length()).joinToString("\n") { result.logs.optString(it) }
             recordSubscriptionLog(id, if (result.exitCode == 0) "info" else "error", log)
             if (result.status == "aborted") return ok(JSONObject().put("data", JSONObject().put("id", id).put("stopped", true).put("status", "stopped")))
-            if (result.exitCode != 0) return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
+            if (result.exitCode != 0) {
+                // clone 失败（超时、网络中断、认证失败）时把这次建出来的目录清掉：
+                // 否则会留下一个只有 .git 半残骨架、连 shallow.lock 都没删的空工作区，
+                // 下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」，只能手动删目录才能恢复。
+                discardFailedClone(target, wasGitRepository = isGit)
+                return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
+            }
             writableDatabase.execSQL("UPDATE local_subscriptions SET last_sync=?,last_pull_at=?,updated_at=? WHERE id=?", arrayOf<Any?>(Instant.now().toString(), Instant.now().toString(), Instant.now().toString(), id))
             ok(JSONObject().put("data", JSONObject().put("id", id).put("path", directoryName).put("status", "success")))
         } finally {
             cleanup()
         }
     }
+
+    /**
+     * 清掉失败 clone 留下的目标目录。
+     *
+     * 只在「这次拉取之前该目录还不是 Git 仓库」时删除——原本就已经是仓库的（增量 pull 失败）
+     * 不能动，里面是用户已有的订阅内容。
+     */
+    private fun discardFailedClone(target: File, wasGitRepository: Boolean) =
+        discardFailedCloneDirectory(target, wasGitRepository)
 
     private fun gitSshEnvironment(sshKeyId: Long?): Pair<Map<String, String>, () -> Unit> {
         if (sshKeyId == null || sshKeyId <= 0L) return emptyMap<String, String>() to {}
@@ -5964,7 +6022,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
     private fun createDependencies(json: JSONObject): NanoHTTPD.Response {
         val names = json.optJSONArray("names") ?: JSONArray()
-        val depType = normalizeDependencyType(json.optString("type", "nodejs"))
+        // type 必须显式给出（与上游一致）：以前默认成 "nodejs"，把 `{"names":["requests"]}` 这种
+        // 没写类型的 Python 包请求当成 npm 包装进依赖表，用户看到的是「装上了」但脚本 import 失败，
+        // 而且装进去的是 npm 上同名但完全无关的另一个包。
+        val rawType = json.optString("type").trim()
+        if (rawType.isEmpty()) {
+            return error(NanoHTTPD.Response.Status.BAD_REQUEST, "缺少 type 字段；请求体应为 {\"type\": \"python\"|\"nodejs\"|\"system\", \"names\": [...]}")
+        }
+        val depType = normalizeDependencyType(rawType)
             ?: return error(NanoHTTPD.Response.Status.BAD_REQUEST, "UNSUPPORTED_DEPENDENCY_TYPE: Android fallback supports pip/python, npm/nodejs, and rootfs system packages")
         if (names.length() == 0) return error(NanoHTTPD.Response.Status.BAD_REQUEST, "缺少 names 数组或内容为空；请求体应为 {\"type\": ..., \"names\": [...]}")
         val now = Instant.now().toString()
@@ -6122,12 +6187,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         } catch (_: Exception) { emptyMap() }
     }
 
-    private fun normalizeDependencyType(raw: String): String? = when (raw.trim().lowercase()) {
-        "python", "pip" -> "python"
-        "node", "nodejs", "npm" -> "nodejs"
-        "system", "linux", "os", "apk", "apt", "apt-get", "yum", "dnf" -> raw.trim().lowercase()
-        else -> null
-    }
+    private fun normalizeDependencyType(raw: String): String? = DependencyStorage.normalizeDependencyTypeValue(raw)
 
     private fun installedPipResponse(): NanoHTTPD.Response {
         if (!AndroidLinuxRuntime.guestRuntimeAvailable(appContext, "/usr/bin/python3")) {

@@ -1,6 +1,7 @@
 package com.daidai.daidai_app
 
 import fi.iki.elonen.NanoHTTPD
+import java.nio.file.Files
 import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -316,6 +317,44 @@ class LocalPanelFallbackContractTest {
         assertTrue(LocalPanelStore.canCloneIntoDirectory(true, true, false, false))
         assertFalse(LocalPanelStore.canCloneIntoDirectory(true, true, false, true))
         assertFalse(LocalPanelStore.canCloneIntoDirectory(true, false, false, false))
+    }
+
+    // 真机回归：GitHub clone 超时后留下了只有 .git 半残骨架的目录（连 shallow.lock 都在），
+    // 下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」，用户只能手动删目录才能恢复。
+
+    @Test
+    fun `failed first clone removes the half built directory`() {
+        val root = Files.createTempDirectory("sub-failed-clone").toFile()
+        val target = root.resolve("dev-sub").apply { mkdirs() }
+        target.resolve(".git/shallow.lock").apply { parentFile.mkdirs(); writeText("lock") }
+
+        val removed = LocalPanelStore.discardFailedCloneDirectory(target, wasGitRepository = false)
+
+        assertTrue("expected directory to be removed", removed)
+        assertFalse("expected target to be gone", target.exists())
+    }
+
+    @Test
+    fun `failed pull keeps an existing git repository untouched`() {
+        val root = Files.createTempDirectory("sub-failed-pull").toFile()
+        val target = root.resolve("dev-sub").apply { mkdirs() }
+        target.resolve(".git/HEAD").apply { parentFile.mkdirs(); writeText("ref: refs/heads/main") }
+        target.resolve("keep.js").writeText("console.log(1)")
+
+        val removed = LocalPanelStore.discardFailedCloneDirectory(target, wasGitRepository = true)
+
+        assertFalse("expected existing repo to be kept", removed)
+        assertTrue(target.exists())
+        assertEquals("console.log(1)", target.resolve("keep.js").readText())
+    }
+
+    @Test
+    fun `git operations get a longer timeout than package installs`() {
+        // 90 秒是给单包安装的；GitHub clone 在移动网络下经常超过它，照搬会让订阅拉取稳定超时。
+        assertTrue(
+            "git timeout must exceed install timeout",
+            ScriptCompatibility.GIT_OPERATION_TIMEOUT_SECONDS > ScriptCompatibility.INSTALL_TIMEOUT_SECONDS,
+        )
     }
 
     @Test

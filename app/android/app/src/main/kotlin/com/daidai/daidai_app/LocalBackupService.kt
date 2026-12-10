@@ -38,6 +38,18 @@ internal class LocalBackupService(
     private val backupDir get() = File(context.filesDir, "backups").apply { mkdirs() }
     private val scriptsPath get() = File(context.filesDir, "local-panel/scripts")
     private val scriptsDir get() = scriptsPath.apply { mkdirs() }
+
+    /**
+     * 备份文件名里的时间戳：面板时区配置优先，未配置时用设备系统时区。
+     *
+     * 输出形如 `2026-12-10T22-30-05`（`: `换成 `-` 以兼容文件名）。
+     */
+    private fun panelLocalTimestampName(): String {
+        val zone = AndroidLinuxRuntime.panelTimezone(context)
+            ?.let { runCatching { java.time.ZoneId.of(it) }.getOrNull() }
+            ?: java.time.ZoneId.systemDefault()
+        return DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH-mm-ss").withZone(zone).format(Instant.now())
+    }
     private val restoreJournalFile get() = File(context.filesDir, RESTORE_JOURNAL_NAME)
 
     data class StoredFile(val file: File)
@@ -104,7 +116,9 @@ internal class LocalBackupService(
         val archive = buildGoArchive(manifest, scripts)
         val payload = if (password.isBlank()) archive else encryptGoEnvelope(archive, password)
         val suffix = if (password.isBlank()) ".tgz" else ".enc"
-        val filename = "daidai-android-${DateTimeFormatter.ISO_INSTANT.format(Instant.now()).replace(':', '-')}$suffix"
+        // 文件名用面板本地时间（面板时区配置优先，否则设备时区）：原来用 ISO_INSTANT 是 UTC，
+        // 用户晚上 10 点做的备份在列表里显示成同一天下午 2 点，对着文件名找备份时很容易选错。
+        val filename = "daidai-android-${panelLocalTimestampName()}$suffix"
         val output = safeFile(filename, mustExist = false)!!
         val temporary = File(backupDir, ".${output.name}.${System.nanoTime()}.tmp")
         try {
