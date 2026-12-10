@@ -238,6 +238,13 @@ class LocalPanelHttpServer(
             if (session.uri == "/api/open-api/token" || session.uri == "/api/v1/open-api/token") {
                 return store.serveOpenApiToken(session)
             }
+            // MCP 必须在通用业务鉴权之前处理：MCP 只认开放 API 应用凭据（Basic app_key:app_secret
+            // 或应用令牌），不能走 authorizeBusinessRequest 那条「登录态」判定，
+            // 否则用应用凭据调 MCP 会先被拦成 401「登录态已失效」。
+            // MCP 的总开关判定也放在自己这层（未开启时按 Go 口径回 403 而不是 401）。
+            if (session.uri == "/api/mcp" || session.uri == "/api/v1/mcp") {
+                return mcpEndpoint.handle(session) ?: store.serveMcp()
+            }
             if (!hasLocalToken) {
                 if (session.uri.startsWith("/api/open-api") || session.uri.startsWith("/api/v1/open-api")) {
                     if (!store.isAuthorized(session)) return jsonError(Response.Status.UNAUTHORIZED, "登录态已失效，请重新登录")
@@ -266,7 +273,6 @@ class LocalPanelHttpServer(
             if (api.startsWith("/api/system/panel-log")) return store.panelLog(session)
             if (api.startsWith("/api/system/badges")) return store.serveSystemBadges()
             if (api == "/api/notification-channels") return store.serveNotificationChannelsList()
-            if (api == "/api/mcp") return mcpEndpoint.handle(session) ?: store.serveMcp()
             if (LocalPanelStore.isRecoveryRequest(session.method, uri)) return store.serveBackup(session)
             if (api.startsWith("/api/system/panel-settings")) return store.servePanelSettings(session)
             if (api == "/api/system/config-script") return store.serveConfigScript(session)
