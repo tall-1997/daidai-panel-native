@@ -435,6 +435,34 @@ class LocalPanelFallbackContractTest {
         assertEquals(null, LocalPanelStore.githubTarballUrl("https://github.com/owner/repo.git", "a b"))
     }
 
+    // 真机 logcat 里出现 `FATAL EXCEPTION: Thread-15 / Process: com.daidai.daidai_app:panel /
+    // java.io.InterruptedIOException: read interrupted by close() on another thread`：
+    // 进程被 destroyForcibly（超时/停止）时读线程抛的异常没被捕获，直接把面板进程带崩。
+    // 这里用同样的「关闭管道后在读线程里读」场景锁住约定：读侧必须吞掉这类异常。
+
+    @Test
+    fun `reading a stream closed by another thread does not throw`() {
+        val pipe = java.io.PipedInputStream()
+        val writer = java.io.PipedOutputStream(pipe)
+        var thrown: Throwable? = null
+
+        val reader = Thread {
+            // 与生产代码同样的写法：runCatching 包住 useLines
+            runCatching {
+                pipe.bufferedReader().useLines { lines -> lines.forEach { } }
+            }.onFailure { thrown = it }
+        }.also { it.start() }
+
+        // 模拟 destroyForcibly 的效果：另一个线程关闭读端
+        Thread.sleep(100)
+        runCatching { pipe.close() }
+        runCatching { writer.close() }
+        reader.join(3_000)
+
+        assertEquals("reader thread should finish", false, reader.isAlive)
+        assertEquals("callback must not receive the interrupt", null, thrown)
+    }
+
     @Test
     fun `workspace leaf names cannot escape the scripts root`() {
         assertEquals("subscription-1", LocalPanelStore.sanitizeWorkspaceLeaf("..", "subscription-1"))

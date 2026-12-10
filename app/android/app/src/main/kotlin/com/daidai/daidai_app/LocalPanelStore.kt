@@ -4100,10 +4100,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
             }
             val output = Collections.synchronizedList(mutableListOf<String>())
             val reader = Thread {
-                process.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        output += line
-                        appendScriptRunLog(runId, line)
+                // 同 runLocalProcess 的读线程：停止/超时会关掉管道，InterruptedIOException
+                // 属于收尾正常现象，未捕获会把 `:panel` 进程带崩。
+                runCatching {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            output += line
+                            appendScriptRunLog(runId, line)
+                        }
                     }
                 }
             }.also { it.start() }
@@ -4278,8 +4282,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
             }
             val output = Collections.synchronizedList(mutableListOf<String>())
             val reader = Thread {
-                started.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line -> output += line; onLine?.invoke(line) }
+                // 进程被 destroyForcibly / 超时 / 用户停止时会关掉管道，读线程随之抛
+                // InterruptedIOException（"read interrupted by close() on another thread"）。
+                // 这是收尾阶段的正常现象，必须在这里吞掉——线程里未捕获的异常会直接把
+                // `:panel` 进程带崩（真机 logcat 里就是 FATAL EXCEPTION: Thread-15）。
+                runCatching {
+                    started.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line -> output += line; onLine?.invoke(line) }
+                    }
                 }
             }.also { it.start() }
             val finished = started.waitFor(timeoutSeconds, TimeUnit.SECONDS)
