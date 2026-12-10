@@ -468,8 +468,9 @@ internal class McpTools(
             JSONObject().put("data", objectOf(call("POST", "/scripts/run-code", emptyMap(), body)))
         }
         "run_script" -> {
-            // POST /scripts/run 读 {name} 作为脚本路径（与网页端一致），args 透传给脚本。
-            val body = JSONObject().put("name", requireText(args, "path"))
+            // 面板 runScript 读的是 path（不是 name）：见 LocalPanelStore.runScript
+            //   val path = cleanScriptPath(json.optString("path", "script.py"))
+            val body = JSONObject().put("path", requireText(args, "path"))
             args.optString("args").takeIf { it.isNotEmpty() }?.let { body.put("args", it) }
             JSONObject().put("data", objectOf(call("POST", "/scripts/run", emptyMap(), body)))
         }
