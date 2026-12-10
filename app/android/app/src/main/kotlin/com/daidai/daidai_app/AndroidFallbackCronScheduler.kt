@@ -39,7 +39,10 @@ internal class AndroidFallbackCronScheduler(private val store: LocalPanelStore) 
 
     private fun tickSafely() {
         try {
-            val now = ZonedDateTime.now()
+            // 用面板时区算「现在」，不能写 ZonedDateTime.now()（那是设备系统时区）：
+            // 管理员把面板时区设成 Asia/Tokyo 之后，cron 表达式里的 0 6 * * * 要按东京时间触发，
+            // 和脚本里 TZ 看到的本地时间保持一致。
+            val now = store.panelNow()
             if (!tickGate.claimSecond(now.toEpochSecond())) return
             val unprocessedMinutes = tickGate.claimUnprocessedMinutes(now.toEpochSecond() / 60)
             if (tickGate.claimMaintenanceMinute(now.toEpochSecond() / 60)) {
@@ -124,7 +127,7 @@ internal class AndroidFallbackCronScheduler(private val store: LocalPanelStore) 
         val scheduledMinute = now.toEpochSecond() / 60
         if (started.get()) runCatching {
             ticker.schedule({
-                if (ZonedDateTime.now().toEpochSecond() / 60 == scheduledMinute) runBackupAsync(now)
+                if (store.panelNow().toEpochSecond() / 60 == scheduledMinute) runBackupAsync(now)
             }, 10, TimeUnit.SECONDS)
         }
     }
@@ -234,11 +237,19 @@ internal object CronExpression {
     }
 
     
-    fun nextRunTimes(expression: String, count: Int = 5, from: ZonedDateTime = ZonedDateTime.now()): List<ZonedDateTime> {
+    /**
+     * 从 [from] 起算接下来的 [count] 次执行时刻。
+     *
+     * [from] 决定按哪个时区解释 cron 表达式，调用方必须传「面板时区下的现在」
+     * （`LocalPanelStore.panelNow()`）或带时区的基准时刻；传 null 会退回设备时区，
+     * 只在纯工具场景（如离线校验表达式语法）才应该这样用。
+     */
+    fun nextRunTimes(expression: String, count: Int = 5, from: ZonedDateTime? = null): List<ZonedDateTime> {
         if (count <= 0 || !isValid(expression)) return emptyList()
+        val base = from ?: ZonedDateTime.now()
         val fields = expression.trim().split(Regex("\\s+"))
         val sixField = fields.size == 6
-        var cursor = from.withNano(0).plusSeconds(1)
+        var cursor = base.withNano(0).plusSeconds(1)
         if (!sixField && cursor.second != 0) {
             cursor = cursor.plusMinutes(1).withSecond(0)
         }

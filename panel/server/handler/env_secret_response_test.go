@@ -197,6 +197,70 @@ func TestEnvExportRedactsSecretsByDefault(t *testing.T) {
 	}
 }
 
+// 导出会把 secret 变量换成遮蔽串；导入时必须认得它，不能把遮蔽串当成真值写库，
+// 否则「导出 -> 导入」一圈下来，敏感变量就从真值变成一串星号。
+func TestEnvImportKeepsStoredSecretWhenValueIsRedacted(t *testing.T) {
+	root := testutil.SetupTestEnv(t)
+	if err := service.InitializeRuntimeSecurity(root); err != nil {
+		t.Fatalf("initialize runtime security: %v", err)
+	}
+
+	engine := newProtectedRouter()
+	user := testutil.MustCreateUser(t, "env-export-import", "operator")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+	headers := map[string]string{"Authorization": "Bearer " + token}
+
+	// 走真实写入路径密封（value 列为空、明文在 sealed 里），和线上数据同构。
+	env := &model.EnvVar{Name: "KEEP_SECRET", Secret: true, Enabled: true, Position: 1000}
+	if err := service.SealEnvVarForWrite(context.Background(), env, "real-secret"); err != nil {
+		t.Fatalf("seal env: %v", err)
+	}
+	if err := database.DB.Create(env).Error; err != nil {
+		t.Fatalf("create env: %v", err)
+	}
+
+	// 导出一份（值已经是遮蔽串），再原样导入回来。
+	body := fmt.Sprintf(`{"mode":"merge","envs":[{"name":"KEEP_SECRET","value":%q,"secret":true,"enabled":true}]}`,
+		service.RedactedEnvSecretValue)
+	rec := performJSONRequest(engine, http.MethodPost, "/api/v1/envs/import", body, headers, "")
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("import should succeed, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var reloaded model.EnvVar
+	if err := database.DB.First(&reloaded, env.ID).Error; err != nil {
+		t.Fatalf("reload env: %v", err)
+	}
+	if got := service.OpenEnvVarValue(nil, &reloaded); got != "real-secret" {
+		t.Fatalf("import must not replace the stored value with the redaction marker, got %q", got)
+	}
+	if !reloaded.Secret {
+		t.Fatalf("secret flag should survive an export/import round trip")
+	}
+}
+
+// 库里没有这一行、文件里只有遮蔽串时不能把星号当新值写进库，应当明确报错。
+func TestEnvImportRejectsRedactedValueForNewRow(t *testing.T) {
+	testutil.SetupTestEnv(t)
+
+	engine := newProtectedRouter()
+	user := testutil.MustCreateUser(t, "env-export-import-new", "operator")
+	token := testutil.MustCreateAccessToken(t, user.Username, user.Role)
+	headers := map[string]string{"Authorization": "Bearer " + token}
+
+	body := fmt.Sprintf(`{"mode":"merge","envs":[{"name":"ONLY_REDACTED","value":%q,"secret":true}]}`,
+		service.RedactedEnvSecretValue)
+	rec := performJSONRequest(engine, http.MethodPost, "/api/v1/envs/import", body, headers, "")
+
+	var count int64
+	if err := database.DB.Model(&model.EnvVar{}).Where("name = ?", "ONLY_REDACTED").Count(&count).Error; err != nil {
+		t.Fatalf("count env rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("redaction marker must never become a stored value, got %d rows (status=%d body=%s)",
+			count, rec.Code, rec.Body.String())
+	}
+}
 func containsSecret(body, secret string) bool {
 	for i := 0; i+len(secret) <= len(body); i++ {
 		if body[i:i+len(secret)] == secret {

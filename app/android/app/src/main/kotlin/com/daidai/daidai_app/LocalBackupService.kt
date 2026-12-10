@@ -45,9 +45,9 @@ internal class LocalBackupService(
      * 输出形如 `2026-12-10T22-30-05`（`: `换成 `-` 以兼容文件名）。
      */
     private fun panelLocalTimestampName(): String {
-        val zone = AndroidLinuxRuntime.panelTimezone(context)
-            ?.let { runCatching { java.time.ZoneId.of(it) }.getOrNull() }
-            ?: java.time.ZoneId.systemDefault()
+        // 统一走 AndroidLinuxRuntime.panelZone：时区配置只有一处解析逻辑，
+        // 备份文件名、cron、仪表盘分桶才不会各算各的。
+        val zone = AndroidLinuxRuntime.panelZone(context)
         return DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH-mm-ss").withZone(zone).format(Instant.now())
     }
     private val restoreJournalFile get() = File(context.filesDir, RESTORE_JOURNAL_NAME)
@@ -932,7 +932,9 @@ internal class LocalBackupService(
         }
 
         private val taskColumns = setOf("id", "name", "command", "cron_expression", "task_type", "python_version", "task_before", "task_after", "notify_on_failure", "notify_on_success", "notify_on_abort", "notification_channel_id", "status", "labels", "last_run_status", "last_run_logs", "last_log_id", "pinned", "last_startup_auto_run_date", "last_run_at", "timeout", "success_exit_codes", "random_delay_seconds", "max_retries", "retry_interval", "depends_on", "sort_order", "subscription_locked", "log_path", "last_running_time", "allow_multiple_instances", "schedule_policy", "stop_schedule", "created_at", "updated_at")
-        private val envColumns = setOf("id", "name", "value", "remarks", "enabled", "groups_json", "sort_order", "created_at", "updated_at")
+        // secret 必须进白名单：portableEnvRows 已经把它当布尔字段导出，缺了它备份恢复一圈之后
+        // 敏感标记会全部丢失，原本遮蔽的变量恢复后变成明文可见。
+        private val envColumns = setOf("id", "name", "value", "secret", "remarks", "enabled", "groups_json", "sort_order", "created_at", "updated_at")
         private val configColumns = setOf("key", "value", "updated_at")
         private val subscriptionColumns = setOf("id", "name", "url", "enabled", "type", "last_sync", "branch", "schedule", "whitelist", "blacklist", "depend_on", "pre_script", "hook_script", "auto_add_task", "auto_del_task", "status", "last_pull_at", "save_dir", "ssh_key_id", "auth_type", "auth_username", "ca_cert_path", "sub_path", "alias", "force_overwrite", "created_at", "updated_at")
         private val notificationColumns = setOf("id", "name", "type", "config", "push_scope", "enabled", "today_send_count", "today_send_date", "last_test_at", "last_test_status", "created_at", "updated_at")

@@ -230,6 +230,24 @@ object AndroidLinuxRuntime {
     }.getOrNull()
 
     /**
+     * 面板「现在」应该按哪个时区算。
+     *
+     * 这是全应用唯一的时区来源：cron 调度、仪表盘日期分桶、备份文件名、脚本环境变量都要用它。
+     * 只用它算「当前时刻/日期」，不要各处各写一份 `ZoneId.systemDefault()`——那样会出现
+     * 管理者把面板时区设成 Asia/Tokyo 之后，脚本里是东京时间、但定时任务仍按手机时区触发的
+     * 割裂状态。配置为空时回落到设备系统时区。
+     */
+    fun panelZone(context: Context): java.time.ZoneId {
+        panelTimezone(context)?.let { configured ->
+            runCatching { java.time.ZoneId.of(configured) }.getOrNull()?.let { return it }
+        }
+        return java.time.ZoneId.systemDefault()
+    }
+
+    /** 面板当前时刻（按 [panelZone]）。 */
+    fun panelNow(context: Context): java.time.ZonedDateTime = java.time.ZonedDateTime.now(panelZone(context))
+
+    /**
      * 校验面板时区取值：必须是 tzdata 认识的名字（`Asia/Shanghai`、`UTC` 之类）。
      *
      * 空串表示「跟随设备系统时区」，原样返回空串。`ZoneId.of` 会接受 `+08:00` 这类固定偏移，

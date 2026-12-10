@@ -96,9 +96,47 @@ class LocalPanelStore(
     )
 
     companion object {
-        const val SCHEMA_VERSION = 20
+        const val SCHEMA_VERSION = 21
         /** 面板时区配置键，与 AndroidLinuxRuntime.PANEL_TIMEZONE_KEY 同值。 */
         const val PANEL_TIMEZONE_KEY = AndroidLinuxRuntime.PANEL_TIMEZONE_KEY
+
+        /** 敏感环境变量在响应里的遮蔽串，与 Go 面板 service.RedactedEnvSecretValue 保持一致。 */
+        const val REDACTED_ENV_SECRET = "********"
+
+        // ---- MCP 配置键：与 Go 侧 model/system_config_registry.go 同名 ----
+        const val MCP_ENABLED_KEY = "mcp_enabled"
+        const val MCP_ALLOW_MUTATIONS_KEY = "mcp_allow_mutations"
+        const val MCP_ALLOW_EXEC_KEY = "mcp_allow_exec"
+
+        /** MCP 端点直接回 JSON 错误（不包 `data`），与 NanoHTTPD 的普通响应同形态。 */
+        internal fun mcpJsonError(status: NanoHTTPD.Response.Status, message: String): NanoHTTPD.Response =
+            NanoHTTPD.newFixedLengthResponse(
+                status, "application/json",
+                JSONObject().put("error", message).toString(),
+            )
+
+        /** MCP 读取请求体：NanoHTTPD 的 session.parseBody 会把内容放进 postData。 */
+        internal fun readSessionBody(session: NanoHTTPD.IHTTPSession): String {
+            val files = HashMap<String, String>()
+            runCatching { session.parseBody(files) }
+            return files["postData"] ?: ""
+        }
+
+        /**
+         * 环境变量在 API 响应里该显示什么值。
+         *
+         * 只有显式标记 secret 的行才遮蔽（与 Go 面板同一契约）：普通变量必须回明文，
+         * 否则网页/App 的编辑页看不到自己填的值。
+         */
+        internal fun envResponseValue(rawValue: String, secret: Boolean): String =
+            if (secret) REDACTED_ENV_SECRET else rawValue
+
+        /**
+         * 更新环境变量时，请求里的 value 是否应该写库。
+         *
+         * 前端拿到的是遮蔽串，原样回传时必须跳过，否则会把真值覆盖成一串星号。
+         */
+        internal fun shouldWriteEnvValue(rawValue: String): Boolean = rawValue != REDACTED_ENV_SECRET
         private const val RAW_LOG_TICKET_TTL_SECONDS = 120
         internal val LOCAL_USERS_CREATE_SQL = """CREATE TABLE local_users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -584,6 +622,7 @@ class LocalPanelStore(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 value TEXT NOT NULL DEFAULT '',
+                secret INTEGER NOT NULL DEFAULT 0,
                 remarks TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 groups_json TEXT NOT NULL DEFAULT '[]',
@@ -683,6 +722,11 @@ class LocalPanelStore(
             migrateIdentitySessions(db)
         }
         if (oldVersion < 20) createTwoFactorTable(db)
+        if (oldVersion < 21) {
+            // 环境变量「敏感值」标记：与 Go 面板的 envs.secret 同一契约。
+            // 老数据一律按普通变量处理（DEFAULT 0），不追溯改变任何已有行的可见性。
+            addColumnIfMissing(db, "envs", "secret", "INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, declaration: String) {
@@ -1485,6 +1529,19 @@ class LocalPanelStore(
         }
     }
 
+    /** 给指定应用签发一枚访问令牌（MCP 用 Basic 凭据换内部回放令牌时复用同一逻辑）。 */
+    private fun issueOpenApiTokenForApp(appId: Long): String {
+        val accessToken = randomToken()
+        val now = Instant.now()
+        writableDatabase.insert("open_api_tokens", null, ContentValues().apply {
+            put("app_id", appId)
+            put("access_token", accessToken)
+            put("expires_at", now.plusSeconds(OPEN_API_TOKEN_TTL_SECONDS).toString())
+            put("created_at", now.toString())
+        })
+        return accessToken
+    }
+
     fun serveOpenApiToken(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
         val json = body(session)
         val appKey = json.optString("app_key").trim()
@@ -1788,7 +1845,9 @@ rejectIfUserCannotMutate(session)?.let { return it }
                 if (!includeDisabled && cursor.int("enabled") == 0) continue
                 try {
                     sendChannel(cursor.string("type"), JSONObject(cursor.string("config")), title, content); sent++
-                    val today = java.time.LocalDate.now().toString()
+                    // 「今日发送数」按面板时区换日：否则面板时区与设备时区不同时，
+                    // 统计会在错误的时刻归零/累加，和仪表盘其它计数对不上。
+                    val today = java.time.LocalDate.now(panelZone()).toString()
                     writableDatabase.execSQL("UPDATE notification_channels SET today_send_count=CASE WHEN today_send_date=? THEN today_send_count+1 ELSE 1 END,today_send_date=? WHERE id=?", arrayOf<Any?>(today, today, id))
                     if (isTest) writableDatabase.execSQL("UPDATE notification_channels SET last_test_at=?,last_test_status='success' WHERE id=?", arrayOf<Any?>(Instant.now().toString(), id))
                 } catch (e: Exception) {
@@ -2404,6 +2463,12 @@ rejectIfUserCannotMutate(session)?.let { return it }
         appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
     }.getOrNull() ?: "android-local"
 
+    /** 面板当前时刻（按面板时区配置，未配置则跟随设备）。cron 调度与仪表盘都用它。 */
+    internal fun panelNow(): java.time.ZonedDateTime = AndroidLinuxRuntime.panelNow(appContext)
+
+    /** 面板时区。 */
+    internal fun panelZone(): java.time.ZoneId = AndroidLinuxRuntime.panelZone(appContext)
+
     fun serveBackup(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
 rejectIfUserBelowRole(session, "admin")?.let { return it }
                 val uri = normalizeApiPath(session.uri)
@@ -2475,7 +2540,9 @@ rejectIfUserBelowRole(session, "admin")?.let { return it }
         val rangeDays = session.parms["range"]?.toIntOrNull()?.takeIf { it in 1..90 } ?: 7
         val enabledTasks = readableDatabase.rawQuery("SELECT COUNT(*) FROM tasks WHERE status > 0", null).use { it.moveToFirst(); it.getLong(0) }
         val runningTasks = runningTaskIds.size
-        val zone = java.time.ZoneId.systemDefault()
+        // 日期分桶必须跟面板时区，不能写 ZoneId.systemDefault()：否则管理员把面板时区设成
+        // Asia/Tokyo 后，脚本里的「今天」和仪表盘统计的「今天」不是同一天，跨零点时尤其明显。
+        val zone = panelZone()
         val today = java.time.LocalDate.now(zone)
         val todayStart = today.atStartOfDay(zone).toInstant()
         val tomorrowStart = today.plusDays(1).atStartOfDay(zone).toInstant()
@@ -2893,11 +2960,21 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
             // GitHub 仓库改用 curl 拉 tarball 解压，让订阅功能在本机可用。
             recordSubscriptionLog(id, "warn", log)
             val tarballUrl = githubTarballUrl(url, branch)
-            if (tarballUrl != null && !isGit) {
+            // 私有仓库（配了 SSH 密钥，或地址带凭据）不能走匿名归档下载：
+            // codeload 会回 404/401，日志里还会把「认证失败」伪装成「已回退下载」，
+            // 把用户引到错误的方向。这类仓库只能靠 git，失败就如实报错。
+            val privateRepo = (sshKeyId != null && sshKeyId > 0L) || url.contains('@')
+            if (tarballUrl != null && !isGit && !privateRepo) {
                 recordSubscriptionLog(id, "info", "git 拉取失败，回退为下载 GitHub 归档: $tarballUrl")
                 discardFailedClone(target, wasGitRepository = false)
                 val fallback = pullGithubTarball(id, tarballUrl, target)
                 if (fallback != null) return fallback
+            } else if (tarballUrl != null && privateRepo) {
+                recordSubscriptionLog(
+                    id,
+                    "error",
+                    "Git 拉取失败。该订阅配置了 SSH 密钥或地址内带凭据（私有仓库），不支持改走公开归档下载，请检查网络与凭据。",
+                )
             } else if (tarballUrl == null) {
                 recordSubscriptionLog(
                     id,
@@ -2908,6 +2985,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
             // 兜底清理：clone 失败时把这次建出来的目录清掉，避免留下只有 .git 的半残骨架
             // （带 shallow.lock），下次拉取被 canCloneIntoDirectory 判成「非空的 Git 仓库」。
+            // 注意放在回退之后：回退自己会重建目录，先清再拉会让「回退也失败」时连现场都没了。
             discardFailedClone(target, wasGitRepository = isGit)
             return error(NanoHTTPD.Response.Status.INTERNAL_ERROR, "Git pull failed")
         } finally {
@@ -3543,10 +3621,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
 
     private fun envJson(cursor: Cursor): JSONObject {
         val groups = JSONArray(cursor.string("groups_json"))
+        val secret = cursor.int("secret") == 1
         return JSONObject()
             .put("id", cursor.long("id"))
             .put("name", cursor.string("name"))
-            .put("value", cursor.string("value"))
+            // 与 Go 面板同一口径：标记为敏感的变量在响应里只回遮蔽串，避免明文出现在
+            // 列表、审计日志或浏览器缓存里；脚本运行时仍由 runtimeEnvironment 取真实值。
+            .put("value", envResponseValue(cursor.string("value"), secret))
+            .put("secret", secret)
             .put("remarks", cursor.string("remarks"))
             .put("enabled", cursor.int("enabled") == 1)
             .put("group", (0 until groups.length()).joinToString(",") { groups.optString(it) })
@@ -5849,7 +5931,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
                 ),
             )
         }
-        val next = JSONArray(CronExpression.nextRunTimes(expression, 5).map { it.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME) })
+        // 传面板时区下的「现在」：任务表单展示的「下次执行」要和真正触发时的时区一致。
+        val next = JSONArray(CronExpression.nextRunTimes(expression, 5, panelNow()).map { it.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME) })
         val six = CronExpression.fieldCount(expression) == 6
         return ok(
             JSONObject().put(
@@ -5962,6 +6045,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val values = ContentValues().apply {
             put("name", json.optString("name").trim())
             put("value", json.optString("value"))
+            // secret 与 Go 面板同义：标记后只在响应里遮蔽，脚本运行时仍是真实值。
+            put("secret", if (json.optBoolean("secret", false)) 1 else 0)
             put("remarks", json.optString("remarks"))
             put("enabled", if (json.optBoolean("enabled", true)) 1 else 0)
             put("groups_json", normalizeGroups(json).toString())
@@ -5972,7 +6057,17 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         return created(JSONObject().put("data", JSONObject().put("id", id)))
     }
 
+    /** 把库里的原始行读成 JSON（值取真实值，供备份/内部使用）。 */
+    private fun envRowsRaw(): JSONArray = queryRows(
+        "SELECT * FROM envs ORDER BY sort_order ASC, id DESC"
+    ) { cursor ->
+        envJson(cursor).apply { put("value", cursor.string("value")) }
+    }
+
     private fun exportEnvs(asObject: Boolean): NanoHTTPD.Response {
+        // 导出与 Go 面板同口径：secret 变量在导出里也只给遮蔽串，并带上 secret 标记。
+        // 导入端认得这个遮蔽串，不会把它当真值写库（见 upsertEnv / Go 的 Import）；
+        // 这样「导出 → 导入」既不会泄露明文，也不会把真值换成星号。
         val rows = envRows()
         if (!asObject) return ok(JSONObject().put("data", rows))
         val data = JSONObject()
@@ -5984,6 +6079,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
     }
 
     private fun exportEnvFiles(json: JSONObject): NanoHTTPD.Response {
+        // 同 exportEnvs：secret 变量同样只给遮蔽串。
         val rows = envRows()
         val dotenv = StringBuilder()
         val jsonObject = JSONObject()
@@ -6028,20 +6124,34 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val now = Instant.now().toString()
         val name = json.optString("name").trim()
         require(name.isNotBlank()) { "变量名不能为空" }
+        val remarks = json.optString("remarks")
+        val rawValue = json.optString("value")
+        // 导出里 secret 变量只有遮蔽串。命中时：已有行沿用库里的真值，没有的行明确报错，
+        // 绝不把 ******** 写进库——那会造出一条「看起来是密钥」的废变量。
+        val redacted = !shouldWriteEnvValue(rawValue)
+        val existing = readableDatabase.query(
+            "envs", arrayOf("id", "value"), "name = ? AND remarks = ?", arrayOf(name, remarks), null, null, null,
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.long("id") to cursor.string("value") else 0L to ""
+        }
+        val existingId = existing.first
+        if (redacted) {
+            if (existingId <= 0) {
+                throw IllegalArgumentException("变量 $name 只有遮蔽值（导出时已抹掉真值），请手工重填")
+            }
+        }
         val values = ContentValues().apply {
             put("name", name)
-            put("value", json.optString("value"))
-            put("remarks", json.optString("remarks"))
+            if (!redacted) put("value", rawValue)
+            // 导入文件里带 secret 就照写，保证「导出 → 导入」一圈后敏感标记还在。
+            put("secret", if (json.optBoolean("secret", false)) 1 else 0)
+            put("remarks", remarks)
             put("enabled", if (json.optBoolean("enabled", true)) 1 else 0)
             put("groups_json", normalizeGroups(json).toString())
             put("updated_at", now)
         }
-        val remarks = json.optString("remarks")
-        val existing = readableDatabase.query("envs", arrayOf("id"), "name = ? AND remarks = ?", arrayOf(name, remarks), null, null, null).use { cursor ->
-            if (cursor.moveToFirst()) cursor.long("id") else 0L
-        }
-        if (existing > 0) {
-            writableDatabase.update("envs", values, "id = ?", arrayOf(existing.toString()))
+        if (existingId > 0) {
+            writableDatabase.update("envs", values, "id = ?", arrayOf(existingId.toString()))
         } else {
             values.put("created_at", now)
             writableDatabase.insertOrThrow("envs", null, values)
@@ -6058,9 +6168,15 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         }
         val values = ContentValues().apply {
             listOf("name", "value", "remarks").forEach { key ->
-                if (json.has(key)) put(key, json.optString(key).let { v -> if (key == "name") v.trim() else v })
+                if (!json.has(key)) return@forEach
+                val raw = json.optString(key)
+                // 前端拿到的是遮蔽后的 ********，原样回传时不能把真值覆盖成星号。
+                // 这条与 Go 面板 handler/env.go 的 RedactedEnvSecretValue 判断同口径。
+                if (key == "value" && !shouldWriteEnvValue(raw)) return@forEach
+                put(key, if (key == "name") raw.trim() else raw)
             }
             if (json.has("enabled")) put("enabled", if (json.optBoolean("enabled")) 1 else 0)
+            if (json.has("secret")) put("secret", if (json.optBoolean("secret")) 1 else 0)
             if (json.has("group") || json.has("groups")) put("groups_json", normalizeGroups(json).toString())
             put("updated_at", Instant.now().toString())
         }
@@ -6989,7 +7105,8 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val tasksRunning = try {
             db.rawQuery("SELECT COUNT(*) FROM tasks WHERE status = 2", null).use { it.moveToFirst(); it.getLong(0) }
         } catch (_: Exception) { 0L }
-        val today = java.time.LocalDate.now().atStartOfDay().toString()
+        // 侧栏角标的「今日失败数」同样按面板时区切日，与仪表盘的 today_logs 口径保持一致。
+        val today = java.time.LocalDate.now(panelZone()).atStartOfDay(panelZone()).toString()
         val logsFailedToday = try {
             db.rawQuery("SELECT COUNT(*) FROM task_logs_local WHERE created_at >= ? AND status = 1", arrayOf(today)).use { it.moveToFirst(); it.getLong(0) }
         } catch (_: Exception) { 0L }
@@ -7045,10 +7162,176 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         return ok(JSONObject().put("data", notificationRows()))
     }
 
+    // ===== 内置 MCP 服务（与 Go 侧 handler/mcp.go + mcptools 对齐）=====
+
+    /** MCP 总开关：未开启时所有 MCP 请求一律 403，文案与服务端逐字一致。 */
+    internal fun mcpEnabled(): Boolean = configBool(MCP_ENABLED_KEY, false)
+
+    /** 写入档开关（运行/停止任务、改环境变量、管理脚本、拉订阅等）。 */
+    internal fun mcpAllowMutations(): Boolean = configBool(MCP_ALLOW_MUTATIONS_KEY, false)
+
+    /** 执行代码档开关；必须与写入档同时为真才生效（单独打开没有意义）。 */
+    internal fun mcpAllowExec(): Boolean = configBool(MCP_ALLOW_EXEC_KEY, false)
+
+    /** initialize 响应里的 serverInfo.version。 */
+    internal fun mcpServerVersion(): String = installedVersionName()
+
+    /**
+     * 用开放 API 应用的 app_key:app_secret 换一枚内部回放用的应用令牌。
+     *
+     * 与 Go 侧 `authenticateMCPBasic` 同口径：应用必须存在、启用、且 scopes 显式含 `mcp`。
+     * 失败返回 null（调用方回 401/403），成功返回令牌串。
+     */
+    internal fun mcpIssueAppTokenByCredentials(appKey: String, appSecret: String): String? {
+        val row = readableDatabase.query(
+            "open_api_apps", arrayOf("id", "secret", "enabled", "scopes"), "app_key = ?", arrayOf(appKey), null, null, null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else Triple(cursor.long("id"), cursor.string("secret"), cursor.int("enabled") == 1) to cursor.string("scopes")
+        } ?: return null
+        if (!secretsEqual(row.first.second, appSecret)) return null
+        if (!row.first.third) return null
+        if (!McpProtocol.scopesAllowMcp(row.second)) return null
+        return issueOpenApiTokenForApp(row.first.first)
+    }
+
+    /**
+     * 已有应用令牌是否可用于 MCP。
+     *
+     * 与管理端同一套判定：令牌必须属于「已启用、且 scopes 显式含 mcp」的应用。
+     * 管理员去掉 mcp 勾选后旧令牌立即失效——这里按数据库里应用的当前 scopes 判定，不看令牌签发时的快照。
+     */
+    internal fun mcpAppTokenAllowed(token: String): Boolean {
+        val row = readableDatabase.rawQuery(
+            "SELECT a.id, a.enabled, a.scopes, t.expires_at FROM open_api_tokens t " +
+                "JOIN open_api_apps a ON a.id = t.app_id WHERE t.access_token = ?",
+            arrayOf(token),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null
+            else Quad(cursor.long("id"), cursor.int("enabled") == 1, cursor.string("scopes"), cursor.string("expires_at"))
+        } ?: return false
+        if (!row.second) return false
+        if (!McpProtocol.scopesAllowMcp(row.third)) return false
+        val expires = runCatching { Instant.parse(row.fourth) }.getOrNull() ?: return false
+        return expires.isAfter(Instant.now())
+    }
+
+    /**
+     * 在进程内把一次调用回放到面板自己的接口上。
+     *
+     * 与 Go 侧 `handler/mcp_dispatch.go` 同地位：不绕过任何鉴权，走的就是 [serve] 这条路径，
+     * 所以开放 API 的 scope 校验、速率限制、调用审计全部照旧生效。
+     *
+     * 返回 `HTTP 状态码 to 响应体`。
+     */
+    internal fun mcpReplay(
+        method: String,
+        apiPath: String,
+        authorization: String,
+        body: String?,
+        contentType: String,
+    ): Pair<Int, String> {
+        val headers = HashMap<String, String>()
+        headers["authorization"] = authorization
+        headers["host"] = "127.0.0.1"
+        headers["origin"] = endpointProvider().trimEnd('/')
+        if (contentType.isNotEmpty()) headers["content-type"] = contentType
+        val session = ReplaySession(method.uppercase(), "/api/v1" + apiPath, headers, body ?: "")
+        val response = try {
+            dispatchReplay(session)
+        } catch (error: Exception) {
+            return 500 to JSONObject().put("error", error.message ?: error.javaClass.simpleName).toString()
+        }
+        val text = readResponseText(response)
+        return statusCodeOf(response) to text
+    }
+
+    /**
+     * 按路径把回放请求分派给对应的 handler——与 [LocalPanelHttpServer] 的分派口径一致，
+     * 所以回放走的就是正常请求那条路，鉴权与审计不会被跳过。
+     */
+    private fun dispatchReplay(session: NanoHTTPD.IHTTPSession): NanoHTTPD.Response {
+        val uri = session.uri
+        val api = normalizeApiPath(uri)
+        return when {
+            api.startsWith("/api/tasks") -> serveTasks(session)
+            api.startsWith("/api/logs") -> serveLogs(session)
+            api.startsWith("/api/envs") -> serveEnvs(session)
+            api.startsWith("/api/scripts") -> serveScripts(session)
+            api.startsWith("/api/subscriptions") -> serveSubscriptions(session)
+            api.startsWith("/api/deps") -> serveDependencies(session)
+            api.startsWith("/api/notifications") -> serveNotifications(session)
+            api.startsWith("/api/open-api") -> serveOpenApiToken(session)
+            api.startsWith("/api/configs") -> serveConfigs(session)
+            api.startsWith("/api/system/dashboard") -> serveDashboard(session)
+            api.startsWith("/api/system/stats") -> ok(serveDashboardStats())
+            api.startsWith("/api/system/backups") || api.startsWith("/api/system/backup") ||
+                api.startsWith("/api/system/restore") -> serveBackup(session)
+            api.startsWith("/api/system/info") || api.startsWith("/api/system/machine-code") ->
+                ok(
+                    JSONObject().put(
+                        "data",
+                        JSONObject()
+                            .put("mode", "android_local")
+                            .put("version", installedVersionName())
+                            .put("hostname", android.os.Build.MODEL ?: "android")
+                            .put("os", "Android ${android.os.Build.VERSION.RELEASE}")
+                            .put("arch", AndroidLinuxRuntime.currentAbi()),
+                    ),
+                )
+            else -> error(NanoHTTPD.Response.Status.NOT_FOUND, "回放接口不存在：$api")
+        }
+    }
+
+    private class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    /** 只读 MCP 回放用的最小 IHTTPSession 实现：带方法、URI、头与已读好的请求体。 */
+    private class ReplaySession(
+        private val httpMethod: String,
+        private val requestUri: String,
+        private val requestHeaders: MutableMap<String, String>,
+        private val rawBody: String,
+    ) : NanoHTTPD.IHTTPSession {
+        private val emptyParms: MutableMap<String, String> = HashMap()
+        override fun execute() = Unit
+        override fun getCookies(): fi.iki.elonen.NanoHTTPD.CookieHandler? = null
+        override fun getHeaders(): MutableMap<String, String> = requestHeaders
+        override fun getInputStream(): java.io.InputStream = rawBody.byteInputStream(Charsets.UTF_8)
+        override fun getMethod(): NanoHTTPD.Method = runCatching { NanoHTTPD.Method.valueOf(httpMethod) }
+            .getOrDefault(NanoHTTPD.Method.GET)
+        override fun getParms(): MutableMap<String, String> = emptyParms
+        override fun getParameters(): MutableMap<String, MutableList<String>> {
+            // 回放的路径已经带好了 query 串，需要参数的 handler 会自己解析 uri；
+            // 这里返回空表即可（MCP 工具走的接口都不读 parameters）。
+            return HashMap()
+        }
+        override fun getQueryParameterString(): String = requestUri.substringAfter('?', "")
+        override fun getUri(): String = requestUri
+        override fun parseBody(files: MutableMap<String, String>) {
+            files["postData"] = rawBody
+        }
+        override fun getRemoteIpAddress(): String = "127.0.0.1"
+        override fun getRemoteHostName(): String = "127.0.0.1"
+    }
+
+    /** 把 NanoHTTPD 响应体读成字符串（MCP 回放要把它们再解析一遍）。 */
+    private fun readResponseText(response: NanoHTTPD.Response): String = runCatching {
+        val stream = response.data ?: return ""
+        stream.use { it.readBytes().toString(Charsets.UTF_8) }
+    }.getOrDefault("")
+
+    /** 取 NanoHTTPD 响应的 HTTP 状态码（getStatus 返回的是 IStatus 接口）。 */
+    private fun statusCodeOf(response: NanoHTTPD.Response): Int = runCatching {
+        response.status.requestStatus
+    }.getOrDefault(200)
+
     fun serveMcp(): NanoHTTPD.Response {
-        // MCP 协议需要完整的 Go 运行时;本机实现按 Go 默认(未开启)口径回应,
-        // 与服务端 GET /mcp 在 mcp_enabled=false 时的行为逐字一致。
-        return error(NanoHTTPD.Response.Status.FORBIDDEN, "MCP 服务未开启，请管理员在「系统设置 → MCP 服务」中启用")
+        // 真实实现见 McpEndpoint（JSON-RPC + 三档工具 + 开放 API 鉴权）。
+        // 这里保留兜底：McpEndpoint 未被挂上时明确报错，而不是假装「未开启」骗用户去设置里找。
+        return error(
+            NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE,
+            "MCP 端点未初始化",
+        )
     }
 
     private fun normalizeGroups(json: JSONObject): JSONArray {
