@@ -122,11 +122,20 @@ def safe_command(adb, serial, *args, timeout=30):
 
 
 def install_with_retry(adb, serial, apk_path, attempts=3):
-    """Install an APK, retrying transient emulator failures (e.g. system_server broken pipe)."""
+    """Install an APK, retrying transient emulator failures (e.g. system_server broken pipe).
+
+    安装策略：
+    * 默认用 adb 的 streaming 模式（不传 --no-streaming）。--no-streaming 会把整个
+      APK 先推成临时文件再让 package 服务读，190MB 的包在纯软件模拟（TCG）的
+      x86_64 模拟器上会让 system_server 撑不住，报 "Failure calling service package:
+      Broken pipe" 然后退出码 20 —— release 工作流的 prerelease 演练就是这么挂的。
+    * 超时给到 900 秒：TCG 下装一个大包要按分钟计，原来 300 秒不够。
+    * 重试之间把模拟器等回可响应状态，而不是死睡固定时间。
+    """
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
-            return command(adb, serial, "install", "--no-streaming", "-r", "-t", str(apk_path), timeout=300)
+            return command(adb, serial, "install", "-r", "-t", str(apk_path), timeout=900)
         except RuntimeError as error:
             last_error = error
             print(f"android runtime smoke: install attempt {attempt}/{attempts} failed for {apk_path}: {error}", file=sys.stderr)
@@ -134,6 +143,15 @@ def install_with_retry(adb, serial, apk_path, attempts=3):
                 break
             command(adb, serial, "uninstall", PACKAGE, check=False)
             command(adb, serial, "uninstall", f"{PACKAGE}.test", check=False)
+            # 等系统服务恢复响应，再重试；TCG 下这个空窗可能有一两分钟。
+            for _ in range(30):
+                try:
+                    ready = command(adb, serial, "shell", "getprop", "sys.boot_completed", check=False)
+                    if ready.returncode == 0:
+                        break
+                except RuntimeError:
+                    pass
+                time.sleep(5)
             time.sleep(10)
     raise RuntimeError(f"install failed after {attempts} attempts: {apk_path}\n{last_error}")
 
@@ -377,8 +395,8 @@ def dry_run(args):
             "adb shell getprop ro.product.cpu.abi",
             "adb shell getprop ro.build.version.sdk",
             "adb shell getconf PAGESIZE",
-            f"adb install --no-streaming -r -t {args.apk}",
-            f"adb install --no-streaming -r -t {args.test_apk}",
+            f"adb install -r -t {args.apk}",
+            f"adb install -r -t {args.test_apk}",
             f"adb shell monkey -p {PACKAGE} 1",
             f"adb shell am instrument -w -r -e class {TEST_CLASS} {RUNNER}",
             "parse chunked base64 evidence from am instrument stdout",
