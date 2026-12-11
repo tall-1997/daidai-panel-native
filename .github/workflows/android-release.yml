@@ -432,7 +432,9 @@ jobs:
   x86-device:
     needs: verify-build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # TCG 软件模拟下光是模拟器启动就可能要 20 分钟（smoke 工作流实测整个 job 28 分钟），
+    # 45 分钟太紧，给到 90 分钟与 stable-device 一致。
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v4
@@ -445,11 +447,20 @@ jobs:
           path: candidate
       - name: Run x86_64 candidate runtime smoke
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # 与 android-device-smoke.yml 同一个坑：GitHub runner 是虚拟机、没有 /dev/kvm，
+          # emulator 会降级成 `-accel off`，而新版 emulator 直接拒绝这个模式并退出
+          #   ERROR | Software CPU emulation (-accel off) is not supported.
+          # 不开 TCG 开关，这个 job 一启动就失败（历史上从没绿过）。
+          ANDROID_I_WANT_MY_TCG: 'yes'
         with:
           api-level: 30
           arch: x86_64
           profile: pixel_2
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -cores 4 -memory 4096
+          # 软件模拟下多给核没用（TCG 以单线程翻译为主），内存 2G 也够。
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -cores 2 -memory 2048
+          # TCG 下光是启动就要十几分钟，默认 600 秒必挂（实测等 10 分钟仍未起来）。
+          emulator-boot-timeout: 1800
           disable-animations: true
           script: >-
             python3 scripts/android-runtime-smoke.py run
@@ -466,7 +477,9 @@ jobs:
         with:
           name: x86_64-device-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: evidence/api30-x86_64-4k*
-          if-no-files-found: error
+          # 证据缺失是 smoke 没跑到的结果，不是独立失败原因；
+          # 用 error 会盖住真正的报错。
+          if-no-files-found: warn
           retention-days: 90
 
   stable-device:
