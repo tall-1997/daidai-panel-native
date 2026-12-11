@@ -96,7 +96,7 @@ class LocalPanelStore(
     )
 
     companion object {
-        const val SCHEMA_VERSION = 21
+        const val SCHEMA_VERSION = 22
         /** 面板时区配置键，与 AndroidLinuxRuntime.PANEL_TIMEZONE_KEY 同值。 */
         const val PANEL_TIMEZONE_KEY = AndroidLinuxRuntime.PANEL_TIMEZONE_KEY
 
@@ -114,6 +114,34 @@ class LocalPanelStore(
                 status, "application/json",
                 JSONObject().put("error", message).toString(),
             )
+
+        /**
+         * 订阅类型的规范值（与 Go `model.SubTypeGitRepo` / `SubTypeSingleFile` 一致）。
+         *
+         * 历史包袱：Kotlin 早期实现把默认值写成 `public-remote`，并且只认连字符形式，
+         * 于是同一份数据在网页端（只认 `git-repo` / `single-file`）和本机端看到的不一样。
+         * 老库里既有 `public-remote` 也有 `git_repo`（下划线）——这里统一收敛到连字符，
+         * 迁移与写入都走这个函数。
+         */
+        internal fun normalizeSubscriptionType(raw: String?): String {
+            return when (raw?.trim()?.lowercase()) {
+                null, "", "git-repo", "git_repo", "public-remote", "public_remote", "git", "repo" -> "git-repo"
+                "single-file", "single_file", "file", "single" -> "single-file"
+                else -> raw.trim()
+            }
+        }
+
+        /**
+         * 这个订阅是不是 Git 仓库类型。
+         *
+         * 除了看类型，还按地址兜底（`.git` 后缀、`git@`、`ssh://`）：
+         * 老数据里 type 可能残留任意值，但地址形态是可靠的。
+         */
+        internal fun isGitRepoSubscription(type: String?, url: String?): Boolean {
+            if (normalizeSubscriptionType(type) == "git-repo") return true
+            val target = url?.trim().orEmpty()
+            return target.endsWith(".git") || target.startsWith("git@") || target.startsWith("ssh://")
+        }
 
         /** MCP 读取请求体：NanoHTTPD 的 session.parseBody 会把内容放进 postData。 */
         internal fun readSessionBody(session: NanoHTTPD.IHTTPSession): String {
@@ -190,8 +218,8 @@ class LocalPanelStore(
         private const val LOG_PERSIST_BATCH_SIZE = 16
         private const val MAX_JSON_BODY_BYTES = 16L * 1024 * 1024
         private const val MAX_AVATAR_BYTES = 5L * 1024 * 1024
-        private const val MAX_LOGIN_ATTEMPTS = 5
-        private const val LOGIN_LOCK_DURATION_SECONDS = 15 * 60L
+        internal const val MAX_LOGIN_ATTEMPTS = 5
+        internal const val LOGIN_LOCK_DURATION_SECONDS = 15 * 60L
         private const val OPEN_API_TOKEN_TTL_SECONDS = 24L * 60 * 60
         private const val ACCESS_TOKEN_TTL_SECONDS = 24L * 60 * 60
         private const val SCRIPT_TOKEN_TTL_SECONDS = 2L * 60 * 60
@@ -750,6 +778,15 @@ class LocalPanelStore(
             // 环境变量「敏感值」标记：与 Go 面板的 envs.secret 同一契约。
             // 老数据一律按普通变量处理（DEFAULT 0），不追溯改变任何已有行的可见性。
             addColumnIfMissing(db, "envs", "secret", "INTEGER NOT NULL DEFAULT 0")
+        }
+        if (oldVersion < 22) {
+            // 订阅类型收敛到 Go / 网页端的规范值：本机版早期把默认值写成 public-remote，
+            // 而拉取逻辑只认 git-repo，导致「默认建出来的 Git 订阅」被当成单文件下载。
+            // 老库里可能同时存在 public-remote（默认值）与 git_repo（下划线写法），一并归一。
+            runCatching {
+                db.execSQL("UPDATE local_subscriptions SET type = 'git-repo' WHERE type IN ('public-remote', 'git_repo', 'public_remote', '')")
+                db.execSQL("UPDATE local_subscriptions SET type = 'single-file' WHERE type IN ('single_file', '')")
+            }
         }
     }
 
@@ -2723,7 +2760,7 @@ fun serveDashboardStats(): JSONObject {
                 name TEXT NOT NULL DEFAULT '',
                 url TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 0,
-                type TEXT NOT NULL DEFAULT 'public-remote',
+                type TEXT NOT NULL DEFAULT 'git-repo',
                 last_sync TEXT,
                 branch TEXT NOT NULL DEFAULT '',
                 schedule TEXT NOT NULL DEFAULT '',
@@ -2831,7 +2868,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
             put("name", json.optString("name", ""))
             put("url", json.optString("url", ""))
             put("enabled", if (json.optBoolean("enabled", true)) 1 else 0)
-            put("type", json.optString("type", "public-remote"))
+            put("type", normalizeSubscriptionType(json.optString("type")))
             for (key in listOf("branch", "schedule", "whitelist", "blacklist", "depend_on", "pre_script", "hook_script", "save_dir", "auth_type", "auth_username", "ca_cert_path", "sub_path", "alias")) if (json.has(key)) put(key, json.optString(key))
             for (key in listOf("auto_add_task", "auto_del_task", "force_overwrite")) if (json.has(key)) put(key, if (json.optBoolean(key)) 1 else 0)
             if (json.has("ssh_key_id") && !json.isNull("ssh_key_id")) put("ssh_key_id", json.optLong("ssh_key_id"))
@@ -2910,7 +2947,7 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
             recordSubscriptionLog(id, "error", "已配置 SSH 鉴权，但未找到可用 SSH 密钥")
             return error(NanoHTTPD.Response.Status.BAD_REQUEST, "已配置 SSH 鉴权，但未找到可用 SSH 密钥")
         }
-        val gitRemote = record.type == "git-repo" || record.url.endsWith(".git") || record.url.startsWith("git@") || record.url.startsWith("ssh://")
+        val gitRemote = isGitRepoSubscription(record.type, record.url)
         if (gitRemote) {
             if (!isAllowedGitRemote(record.url)) {
                 recordSubscriptionLog(id, "error", "Git 订阅地址不合法")
@@ -7680,7 +7717,14 @@ rejectIfUserBelowRole(session, "operator")?.let { return it }
         val password = json.optString("password")
         val ip = requestIp(session)
         if (checkLoginLock(ip, username)) {
-            return error(NanoHTTPD.Response.Status.UNAUTHORIZED, "登录失败次数过多，请稍后再试")
+            // 用 429 而不是 401：401 在这条路径上代表「账号或密码不对」，客户端会据此
+            // 提示用户重输密码；被锁定其实是「先别试了」，两者必须能区分。
+            // 与 Go 面板「请求过于频繁」的限流口径保持一致（那边也是 429）。
+            return error(
+                NanoHTTPD.Response.Status.TOO_MANY_REQUESTS,
+                "登录失败次数过多，请稍后再试",
+                JSONObject().put("code", "login_locked").put("retry_after_seconds", LOGIN_LOCK_DURATION_SECONDS),
+            )
         }
         val cursor = readableDatabase.query(
             "local_users",

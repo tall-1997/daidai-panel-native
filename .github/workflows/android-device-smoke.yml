@@ -290,11 +290,23 @@ jobs:
           PY
       - name: Run x86_64 runtime smoke
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # GitHub 的 ubuntu runner 是虚拟机，没有 /dev/kvm，emulator 会把自己降级成
+          # `-accel off`（纯软件 CPU 模拟）。新版 emulator 直接拒绝这个模式：
+          #   ERROR | Software CPU emulation (-accel off) is not supported.
+          #           A hardware CPU accelerator is required (or set ANDROID_I_WANT_MY_TCG=yes ...)
+          # 不开这个开关就等于「一启动就退出」，跟机器快慢无关——这条门禁历史上
+          # 从来没有任何一次绿过。打开 TCG 后软件模拟可用，只是慢，
+          # 所以把 boot timeout 从默认 600 秒提到 1800 秒。
+          ANDROID_I_WANT_MY_TCG: 'yes'
         with:
           api-level: 30
           arch: x86_64
           profile: pixel_2
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -cores 4 -memory 4096
+          # 软件模拟下多给核没用（TCG 以单线程翻译为主），内存 2G 也够，
+          # 省下来的资源让 guest 更稳。
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -cores 2 -memory 2048
+          emulator-boot-timeout: 1800
           disable-animations: true
           script: >-
             python3 scripts/android-runtime-smoke.py run
@@ -311,5 +323,7 @@ jobs:
         with:
           name: android-runtime-smoke-api30-x86_64-4k
           path: evidence/api30-x86_64-4k*
-          if-no-files-found: error
+          # 证据文件缺失是「smoke 没跑到」的结果，不是独立失败原因；
+          # 用 error 会让真正的报错被这一步的红色盖住，排查时反而更慢。
+          if-no-files-found: warn
           retention-days: 30
